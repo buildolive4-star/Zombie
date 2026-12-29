@@ -1,0 +1,6 @@
+{
+  "name": "Dead Zone",
+  "description": "A realistic 3D third-person open-world zombie apocalypse survival shooter with dynamic day-night weather, vehicles, hordes, crafting, and an 8-chapter story.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
