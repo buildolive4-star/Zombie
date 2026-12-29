@@ -195,7 +195,7 @@ class MeshBuilder(initialVertices: Int = 1024) {
      */
     fun addTexturedBuildingWalls(
         cx: Float, cz: Float, w: Float, h: Float, d: Float,
-        tintHex: Long, tileMeters: Float = 10.5f
+        tintHex: Long, tileMeters: Float = 10.5f, baseY: Float = 0f
     ) {
         val r = ((tintHex shr 16) and 0xFF) / 255f
         val g = ((tintHex shr 8) and 0xFF) / 255f
@@ -203,14 +203,15 @@ class MeshBuilder(initialVertices: Int = 1024) {
         val hx = w * 0.5f; val hz = d * 0.5f
         val x0 = cx - hx; val x1 = cx + hx
         val z0 = cz - hz; val z1 = cz + hz
+        val wallH = (h - baseY).coerceAtLeast(0.5f)
         val ux = (w / tileMeters).coerceAtLeast(1f)
         val uz = (d / tileMeters).coerceAtLeast(1f)
-        val uy = (h / tileMeters).coerceAtLeast(1f)
+        val uy = (wallH / tileMeters).coerceAtLeast(0.5f)
 
-        addQuadUv(x0, 0f, z1, 0f, uy, x1, 0f, z1, ux, uy, x1, h, z1, ux, 0f, x0, h, z1, 0f, 0f, 0f, 0f, 1f, r, g, b)
-        addQuadUv(x1, 0f, z0, 0f, uy, x0, 0f, z0, ux, uy, x0, h, z0, ux, 0f, x1, h, z0, 0f, 0f, 0f, 0f, -1f, r * 0.90f, g * 0.90f, b * 0.90f)
-        addQuadUv(x1, 0f, z1, 0f, uy, x1, 0f, z0, uz, uy, x1, h, z0, uz, 0f, x1, h, z1, 0f, 0f, 1f, 0f, 0f, r * 0.86f, g * 0.86f, b * 0.86f)
-        addQuadUv(x0, 0f, z0, 0f, uy, x0, 0f, z1, uz, uy, x0, h, z1, uz, 0f, x0, h, z0, 0f, 0f, -1f, 0f, 0f, r * 0.82f, g * 0.82f, b * 0.82f)
+        addQuadUv(x0, baseY, z1, 0f, uy, x1, baseY, z1, ux, uy, x1, h, z1, ux, 0f, x0, h, z1, 0f, 0f, 0f, 0f, 1f, r, g, b)
+        addQuadUv(x1, baseY, z0, 0f, uy, x0, baseY, z0, ux, uy, x0, h, z0, ux, 0f, x1, h, z0, 0f, 0f, 0f, 0f, -1f, r * 0.90f, g * 0.90f, b * 0.90f)
+        addQuadUv(x1, baseY, z1, 0f, uy, x1, baseY, z0, uz, uy, x1, h, z0, uz, 0f, x1, h, z1, 0f, 0f, 1f, 0f, 0f, r * 0.86f, g * 0.86f, b * 0.86f)
+        addQuadUv(x0, baseY, z0, 0f, uy, x0, baseY, z1, uz, uy, x0, h, z1, uz, 0f, x0, h, z0, 0f, 0f, -1f, 0f, 0f, r * 0.82f, g * 0.82f, b * 0.82f)
     }
 
     fun addCylinder(

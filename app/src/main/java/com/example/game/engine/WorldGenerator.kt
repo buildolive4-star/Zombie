@@ -26,6 +26,7 @@ data class LampPostPos(val x: Float, val z: Float)
 
 data class GeneratedWorldData(
     val materialMeshes: Map<WorldMaterial, GpuMesh>,
+    val shadowMesh: GpuMesh,
     val colliders: List<ColliderBox>,
     val vehicleSpawns: List<VehicleSpawn>,
     val barrelSpawns: List<BarrelSpawn>,
@@ -37,6 +38,7 @@ data class GeneratedWorldData(
 object WorldGenerator {
     fun generateGpuWorld(): GeneratedWorldData {
         val builders = WorldMaterial.entries.associateWith { MeshBuilder(2048) }
+        val shadowBuilder = MeshBuilder(512)
         fun m(mat: WorldMaterial) = builders.getValue(mat)
 
         val colliders = ArrayList<ColliderBox>(320)
@@ -54,17 +56,17 @@ object WorldGenerator {
         fun addModernBuilding(cx: Float, cz: Float, w: Float, h: Float, d: Float, tintHex: Long = 0xFFD8D6D0L) {
             // Ground-floor storefront podium + protruding steel awning canopy
             val podH = (h * 0.28f).coerceIn(4.2f, 6.2f)
-            m(WorldMaterial.FACADE).addTexturedBuildingWalls(cx, cz, w + 0.9f, podH, d + 0.9f, tintHex, 10.5f)
+            m(WorldMaterial.FACADE).addTexturedBuildingWalls(cx, cz, w + 0.9f, podH, d + 0.9f, tintHex, 10.5f, baseY = 0f)
             m(WorldMaterial.METAL).addBox(cx, podH + 0.22f, cz, w + 2.4f, 0.36f, d + 2.4f, 0xFF3E454C)
-            // Recessed main tower shaft (non-boxy stepped skyscraper silhouette!)
-            m(WorldMaterial.FACADE).addTexturedBuildingWalls(cx, cz, w, h, d, tintHex, 10.5f)
-            // Penthouse crown setback on taller skyscrapers
+            // Recessed main tower shaft starts cleanly at podH (zero overlapping walls with podium!)
+            m(WorldMaterial.FACADE).addTexturedBuildingWalls(cx, cz, w, h, d, tintHex, 10.5f, baseY = podH + 0.02f)
+            // Penthouse crown setback on taller skyscrapers starts cleanly at h
             if (h >= 20f) {
                 val crownH = 3.8f
-                m(WorldMaterial.FACADE).addTexturedBuildingWalls(cx, cz, w * 0.66f, h + crownH, d * 0.66f, tintHex, 9.5f)
+                m(WorldMaterial.FACADE).addTexturedBuildingWalls(cx, cz, w * 0.66f, h + crownH, d * 0.66f, tintHex, 9.5f, baseY = h + 0.04f)
                 m(WorldMaterial.CONCRETE).addBox(cx, h + crownH + 0.3f, cz, w * 0.68f + 0.4f, 0.6f, d * 0.68f + 0.4f, 0xFF8C8E89)
                 // Exterior steel fire-escape balconies along street-facing edge
-                val sideX = if (cx < 0f) cx + w * 0.5f + 0.55f else cx - w * 0.5f - 0.55f
+                val sideX = if (cx < 0f) cx + w * 0.5f + 0.65f else cx - w * 0.5f - 0.65f
                 var fy = 7.5f
                 while (fy < h - 3f) {
                     m(WorldMaterial.METAL).addBox(sideX, fy, cz, 1.1f, 0.14f, d * 0.55f, 0xFF343B42)
@@ -75,19 +77,19 @@ object WorldGenerator {
                 val wx = cx - w * 0.18f; val wz = cz + d * 0.16f
                 m(WorldMaterial.WOOD).addCylinder(wx, h + 1.8f, wz, 1.3f, 1.3f, 2.4f, 8, 0xFF5D4B3B)
                 m(WorldMaterial.METAL).addCylinder(wx, h + 4.2f, wz, 1.45f, 0.15f, 1.2f, 8, 0xFF42484E)
-                m(WorldMaterial.METAL).addCylinder(cx, h + crownH + 0.4f, cz, 0.14f, 0.05f, 9.0f, 6, 0xFF6A7075)
+                m(WorldMaterial.METAL).addCylinder(cx, h + crownH + 0.62f, cz, 0.14f, 0.05f, 9.0f, 6, 0xFF6A7075)
                 // Subtle glowing amber rooftop aviation beacon
-                m(WorldMaterial.SOLID).addBox(cx, h + crownH + 9.4f, cz, 0.35f, 0.35f, 0.35f, 0xFFEF4444)
+                m(WorldMaterial.SOLID).addBox(cx, h + crownH + 9.8f, cz, 0.35f, 0.35f, 0.35f, 0xFFEF4444)
             }
-            // Concrete roof slab, parapet ledge & AC boxes
-            m(WorldMaterial.CONCRETE).addBox(cx, h + 0.32f, cz, w + 0.5f, 0.64f, d + 0.5f, 0xFF8C8E89)
-            m(WorldMaterial.CONCRETE).addBox(cx + w * 0.2f, h + 1.1f, cz - d * 0.18f, 2.2f, 1.2f, 2.2f, 0xFF7D807E)
-            // Long golden-hour diagonal cast shadow across the wet ground (zero GPU shadow-map cost!)
+            // Concrete roof slab, parapet ledge & AC boxes (offset above wall top to avoid Z-fighting)
+            m(WorldMaterial.CONCRETE).addBox(cx, h + 0.34f, cz, w + 0.5f, 0.64f, d + 0.5f, 0xFF8C8E89)
+            m(WorldMaterial.CONCRETE).addBox(cx + w * 0.2f, h + 1.26f, cz - d * 0.18f, 2.2f, 1.2f, 2.2f, 0xFF7D807E)
+            // Soft cast shadow placed in dedicated alpha-blended offset shadow pass
             val shLen = (h * 0.72f).coerceIn(8f, 28f)
-            m(WorldMaterial.SOLID).addGroundPlane(
+            shadowBuilder.addGroundPlane(
                 cx + w * 0.48f, cz - d * 0.5f + 2f,
                 cx + w * 0.48f + shLen, cz + d * 0.5f + 5.5f,
-                0.058f, 0xFF0A0D10, 0f, 0f, 1f, 1f
+                0.08f, 0xFF0A0D10, 0f, 0f, 1f, 1f
             )
             addSolidCollider(cx, cz, w + 0.9f, d + 0.9f, h)
         }
@@ -148,15 +150,15 @@ object WorldGenerator {
             val sz = if (isNS) 10.6f else 2.65f
             m(WorldMaterial.METAL).addBox(x, 1.48f, z, sx, 2.55f, sz, 0xFF6B6554)
             m(WorldMaterial.CONCRETE).addBox(x, 2.86f, z, sx * 0.96f, 0.25f, sz * 0.96f, 0xFF7D7B72) // roof
-            // Dark shattered window band
-            m(WorldMaterial.SOLID).addBox(x, 1.88f, z, sx + 0.06f, 0.85f, sz * 0.84f, 0xFF18222B)
+            // Dark shattered window band widened clearly outside bus shell to prevent Z-fighting
+            m(WorldMaterial.SOLID).addBox(x, 1.88f, z, sx + 0.14f, 0.85f, sz * 0.84f, 0xFF18222B)
             // Front bumper
-            m(WorldMaterial.CONCRETE).addBox(x, 0.45f, z + sz * 0.51f, sx * 0.98f, 0.38f, 0.24f, 0xFF282C30)
+            m(WorldMaterial.CONCRETE).addBox(x, 0.45f, z + sz * 0.54f, sx * 0.98f, 0.38f, 0.24f, 0xFF282C30)
             // Bus wheels
-            m(WorldMaterial.CONCRETE).addBox(x - sx * 0.48f, 0.45f, z - sz * 0.30f, 0.38f, 0.88f, 0.88f, 0xFF141618)
-            m(WorldMaterial.CONCRETE).addBox(x + sx * 0.48f, 0.45f, z - sz * 0.30f, 0.38f, 0.88f, 0.88f, 0xFF141618)
-            m(WorldMaterial.CONCRETE).addBox(x - sx * 0.48f, 0.45f, z + sz * 0.30f, 0.38f, 0.88f, 0.88f, 0xFF141618)
-            m(WorldMaterial.CONCRETE).addBox(x + sx * 0.48f, 0.45f, z + sz * 0.30f, 0.38f, 0.88f, 0.88f, 0xFF141618)
+            m(WorldMaterial.CONCRETE).addBox(x - sx * 0.50f, 0.45f, z - sz * 0.30f, 0.38f, 0.88f, 0.88f, 0xFF141618)
+            m(WorldMaterial.CONCRETE).addBox(x + sx * 0.50f, 0.45f, z - sz * 0.30f, 0.38f, 0.88f, 0.88f, 0xFF141618)
+            m(WorldMaterial.CONCRETE).addBox(x - sx * 0.50f, 0.45f, z + sz * 0.30f, 0.38f, 0.88f, 0.88f, 0xFF141618)
+            m(WorldMaterial.CONCRETE).addBox(x + sx * 0.50f, 0.45f, z + sz * 0.30f, 0.38f, 0.88f, 0.88f, 0xFF141618)
             addSolidCollider(x, z, sx, sz, 3.0f)
         }
 
@@ -173,44 +175,57 @@ object WorldGenerator {
         // ─── 1. TEXTURED BASE GROUND (Real mipmapped dead grass & soil across entire world) ───
         val half = WorldRegions.WORLD_HALF_SIZE + 40f
         m(WorldMaterial.GROUND).addGroundPlane(-half, -half, half, half, 0f, 0xFF9A9C92, 0f, 0f, 52f, 52f)
-        // River water channel along outer boundaries
-        m(WorldMaterial.SOLID).addGroundPlane(-360f, 250f, 360f, 360f, -0.05f, 0xFF1F384A, 0f, 0f, 1f, 1f)
-        m(WorldMaterial.SOLID).addGroundPlane(-360f, -360f, -298f, 360f, -0.04f, 0xFF1F384A, 0f, 0f, 1f, 1f)
+        // River water channel along outer boundaries (above ground plane to avoid occlusion/Z-fighting)
+        m(WorldMaterial.SOLID).addGroundPlane(-360f, 250f, 360f, 360f, 0.045f, 0xFF1F384A, 0f, 0f, 1f, 1f)
+        m(WorldMaterial.SOLID).addGroundPlane(-360f, -360f, -298f, 249.9f, 0.045f, 0xFF1F384A, 0f, 0f, 1f, 1f)
 
-        // ─── 2. REAL PHOTOGRAPHIC ASPHALT ROADS + MARKINGS + RAISED SIDEWALKS ───
-        // Main North-South Avenue (Hospital -> Player Spawn -> Dead Highway -> Lab)
-        m(WorldMaterial.ROAD_MARKED).addGroundPlane(-7.5f, -252f, 7.5f, 195f, 0.04f, 0xFFCCCCCC, 0f, 0f, 1f, 32f)
-        // Raised concrete sidewalks flanking N-S road
-        m(WorldMaterial.SIDEWALK).addBox(-10.8f, 0.14f, -30f, 6.2f, 0.28f, 440f, 0xFFB8BAB2, 0.3f)
-        m(WorldMaterial.SIDEWALK).addBox(10.8f, 0.14f, -30f, 6.2f, 0.28f, 440f, 0xFFB8BAB2, 0.3f)
+        // ─── 2. NON-OVERLAPPING PHOTOGRAPHIC ASPHALT ROADS + MARKINGS + SPLIT SIDEWALKS ───
+        // Main North-South Avenue (single continuous sheet at y=0.06f)
+        m(WorldMaterial.ROAD_MARKED).addGroundPlane(-7.5f, -252f, 7.5f, 195f, 0.06f, 0xFFCCCCCC, 0f, 0f, 1f, 32f)
+        // Raised concrete sidewalks flanking N-S road (top at y=0.28f; split around E-W roads cleanly)
+        m(WorldMaterial.SIDEWALK).addBox(-10.8f, 0.14f, -70f, 6.2f, 0.28f, 114f, 0xFFB8BAB2, 0.3f)
+        m(WorldMaterial.SIDEWALK).addBox(-10.8f, 0.14f, 99f, 6.2f, 0.28f, 178f, 0xFFB8BAB2, 0.3f)
+        m(WorldMaterial.SIDEWALK).addBox(-10.8f, 0.14f, -197f, 6.2f, 0.28f, 109f, 0xFFB8BAB2, 0.3f)
+        m(WorldMaterial.SIDEWALK).addBox(10.8f, 0.14f, -70f, 6.2f, 0.28f, 114f, 0xFFB8BAB2, 0.3f)
+        m(WorldMaterial.SIDEWALK).addBox(10.8f, 0.14f, 99f, 6.2f, 0.28f, 178f, 0xFFB8BAB2, 0.3f)
+        m(WorldMaterial.SIDEWALK).addBox(10.8f, 0.14f, -197f, 6.2f, 0.28f, 109f, 0xFFB8BAB2, 0.3f)
 
-        // Main East-West Boulevard (Residential <-> Hospital <-> Downtown)
-        m(WorldMaterial.ASPHALT).addGroundPlane(-165f, -7.5f, 198f, 7.5f, 0.05f, 0xFFCCCCCC, 0f, 0f, 32f, 1.5f)
-        // Faded crosswalk stripes right in front of spawn intersection!
+        // Main East-West Boulevard (split strictly around N-S avenue & Eastern arterial — zero overlap!)
+        m(WorldMaterial.ASPHALT).addGroundPlane(-165f, -7.5f, -7.55f, 7.5f, 0.06f, 0xFFCCCCCC, 0f, 0f, 13f, 1.5f)
+        m(WorldMaterial.ASPHALT).addGroundPlane(7.55f, -7.5f, 99.95f, 7.5f, 0.06f, 0xFFCCCCCC, 0f, 0f, 8f, 1.5f)
+        m(WorldMaterial.ASPHALT).addGroundPlane(114.05f, -7.5f, 198f, 7.5f, 0.06f, 0xFFCCCCCC, 0f, 0f, 7f, 1.5f)
+
+        // Faded crosswalk stripes clearly lifted 5cm above asphalt (y=0.11f)
         for (i in -3..3) {
-            m(WorldMaterial.CONCRETE).addGroundPlane(i * 1.9f - 0.5f, -11.5f, i * 1.9f + 0.5f, -8.2f, 0.07f, 0xFFC8C5B8, 0f, 0f, 1f, 1f)
-            m(WorldMaterial.CONCRETE).addGroundPlane(i * 1.9f - 0.5f, 8.2f, i * 1.9f + 0.5f, 11.5f, 0.07f, 0xFFC8C5B8, 0f, 0f, 1f, 1f)
+            m(WorldMaterial.CONCRETE).addGroundPlane(i * 1.9f - 0.5f, -11.5f, i * 1.9f + 0.5f, -8.2f, 0.11f, 0xFFC8C5B8, 0f, 0f, 1f, 1f)
+            m(WorldMaterial.CONCRETE).addGroundPlane(i * 1.9f - 0.5f, 8.2f, i * 1.9f + 0.5f, 11.5f, 0.11f, 0xFFC8C5B8, 0f, 0f, 1f, 1f)
         }
-        // Raised sidewalks along E-W avenue
-        m(WorldMaterial.SIDEWALK).addBox(16f, 0.14f, -10.5f, 340f, 0.28f, 5.2f, 0xFFB8BAB2, 0.3f)
-        m(WorldMaterial.SIDEWALK).addBox(16f, 0.14f, 10.5f, 340f, 0.28f, 5.2f, 0xFFB8BAB2, 0.3f)
+        // Raised sidewalks along E-W avenue (stopped outside N-S sidewalk edges — zero corner overlap!)
+        m(WorldMaterial.SIDEWALK).addBox(-89.5f, 0.14f, -10.5f, 150f, 0.28f, 5.2f, 0xFFB8BAB2, 0.3f)
+        m(WorldMaterial.SIDEWALK).addBox(-89.5f, 0.14f, 10.5f, 150f, 0.28f, 5.2f, 0xFFB8BAB2, 0.3f)
+        m(WorldMaterial.SIDEWALK).addBox(56.8f, 0.14f, -10.5f, 85f, 0.28f, 5.2f, 0xFFB8BAB2, 0.3f)
+        m(WorldMaterial.SIDEWALK).addBox(56.8f, 0.14f, 10.5f, 85f, 0.28f, 5.2f, 0xFFB8BAB2, 0.3f)
+        m(WorldMaterial.SIDEWALK).addBox(156f, 0.14f, -10.5f, 83f, 0.28f, 5.2f, 0xFFB8BAB2, 0.3f)
+        m(WorldMaterial.SIDEWALK).addBox(156f, 0.14f, 10.5f, 83f, 0.28f, 5.2f, 0xFFB8BAB2, 0.3f)
 
-        // Northern Crossroad (Ash Creek <-> Dead Highway <-> Fort Vance)
-        m(WorldMaterial.ASPHALT).addGroundPlane(-135f, -142f, 165f, -128f, 0.04f, 0xFFCCCCCC, 0f, 0f, 24f, 1.2f)
-        // Eastern Arterial (Fort Vance <-> Downtown <-> Factory)
-        m(WorldMaterial.ROAD_MARKED).addGroundPlane(100f, -165f, 114f, 145f, 0.04f, 0xFFCCCCCC, 0f, 0f, 1f, 24f)
+        // Northern Crossroad (split cleanly around N-S avenue & Eastern arterial)
+        m(WorldMaterial.ASPHALT).addGroundPlane(-135f, -142f, -7.55f, -128f, 0.06f, 0xFFCCCCCC, 0f, 0f, 11f, 1.2f)
+        m(WorldMaterial.ASPHALT).addGroundPlane(7.55f, -142f, 99.95f, -128f, 0.06f, 0xFFCCCCCC, 0f, 0f, 8f, 1.2f)
+        m(WorldMaterial.ASPHALT).addGroundPlane(114.05f, -142f, 165f, -128f, 0.06f, 0xFFCCCCCC, 0f, 0f, 4.5f, 1.2f)
+        // Eastern Arterial
+        m(WorldMaterial.ROAD_MARKED).addGroundPlane(100f, -165f, 114f, 145f, 0.06f, 0xFFCCCCCC, 0f, 0f, 1f, 24f)
 
         // ─── 3. ST. MERCY HOSPITAL + IMMEDIATE HERO CITY VISTA (Frame 1 richness!) ───
         addModernBuilding(-24f, -28f, 22f, 16f, 16f, 0xFFE6ECEB)
         addModernBuilding(24f, -28f, 20f, 22f, 16f, 0xFFD2D4D0)
-        // Tall skyline flanking the avenue behind the hospital for awesome cinematic depth!
+        // Tall skyline flanking the avenue behind the hospital
         addModernBuilding(-26f, -54f, 18f, 34f, 16f, 0xFFBFC4C8)
         addModernBuilding(26f, -58f, 18f, 38f, 18f, 0xFFBCC0C4)
         addModernBuilding(-28f, 28f, 16f, 18f, 14f, 0xFFCFC8C0)
         addModernBuilding(28f, 28f, 16f, 14f, 14f, 0xFFC7C4BE)
-        // Hospital red quarantine cross
-        m(WorldMaterial.SOLID).addBox(-24f, 10.5f, -19.8f, 1.2f, 4.2f, 0.25f, 0xFFD93025)
-        m(WorldMaterial.SOLID).addBox(-24f, 10.5f, -19.8f, 4.2f, 1.2f, 0.25f, 0xFFD93025)
+        // Hospital red quarantine cross offset clearly in front of facade wall (z=-19.4f)
+        m(WorldMaterial.SOLID).addBox(-24f, 10.5f, -19.38f, 1.2f, 4.2f, 0.25f, 0xFFD93025)
+        m(WorldMaterial.SOLID).addBox(-24f, 10.5f, -19.28f, 4.2f, 1.2f, 0.25f, 0xFFD93025)
         // Streetlights, traffic signals & electricity poles lining spawn boulevard!
         for (sz in listOf(-46f, -24f, -2f, 20f, 42f)) {
             addStreetLamp(-10.2f, sz, 1f)
@@ -244,7 +259,7 @@ object WorldGenerator {
         m(WorldMaterial.SOLID).addBox(2.8f, 0.35f, -14.8f, 0.35f, 0.7f, 0.35f, 0xFFEA580C)
         // Broken city bus & wrecked abandoned cars right on the avenue!
         addBrokenBus(4.0f, -34f, isNS = true)
-        m(WorldMaterial.SOLID).addGroundPlane(5.2f, -39.5f, 11.4f, -28.0f, 0.06f, 0xFF0A0D10, 0f, 0f, 1f, 1f)
+        shadowBuilder.addGroundPlane(5.2f, -39.5f, 11.4f, -28.0f, 0.08f, 0xFF0A0D10, 0f, 0f, 1f, 1f)
         addWreckedCar(-4.2f, -18f, 0f, 0xFF6B322C)
         addWreckedCar(4.2f, -4f, 90f, 0xFF3E4A52)
         addWreckedCar(-4.6f, 24f, 90f, 0xFF565E52)
@@ -296,8 +311,8 @@ object WorldGenerator {
         addSolidCollider(148f, -124f, 32f, 1.4f, 4f)
         m(WorldMaterial.CONCRETE).addBox(122f, 2.0f, -158f, 1.4f, 4.0f, 38f, 0xFF8E948C)
         addSolidCollider(122f, -158f, 1.4f, 38f, 4f)
-        m(WorldMaterial.ASPHALT).addGroundPlane(134f, -162f, 162f, -136f, 0.08f, 0xFFBBBBBB, 0f, 0f, 2f, 2f)
-        m(WorldMaterial.SOLID).addGroundPlane(142f, -150f, 154f, -148f, 0.1f, 0xFFD9B236, 0f, 0f, 1f, 1f)
+        m(WorldMaterial.ASPHALT).addGroundPlane(134f, -162f, 162f, -136f, 0.06f, 0xFFBBBBBB, 0f, 0f, 2f, 2f)
+        m(WorldMaterial.SOLID).addGroundPlane(142f, -150f, 154f, -148f, 0.11f, 0xFFD9B236, 0f, 0f, 1f, 1f)
 
         // ─── 8. REDLINE INDUSTRIAL FACTORY ───
         addModernBuilding(138f, 114f, 30f, 14f, 18f, 0xFFC0A08E)
@@ -379,6 +394,6 @@ object WorldGenerator {
         ).forEach { lootSpawns.add(it) }
 
         val meshes = builders.mapValues { (_, mb) -> mb.buildGpuMesh() }.filterValues { it.vertexCount > 0 }
-        return GeneratedWorldData(meshes, colliders, vehicleSpawns, barrelSpawns, lootSpawns, campfires, lampPosts)
+        return GeneratedWorldData(meshes, shadowBuilder.buildGpuMesh(), colliders, vehicleSpawns, barrelSpawns, lootSpawns, campfires, lampPosts)
     }
 }

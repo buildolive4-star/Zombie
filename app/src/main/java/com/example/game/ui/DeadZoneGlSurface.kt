@@ -28,6 +28,12 @@ fun DeadZoneGlSurface(
             )
             setEGLContextClientVersion(3)
             preserveEGLContextOnPause = true
+            try {
+                // Request 24-bit depth buffer explicitly so large open-world draw distances do not Z-fight
+                setEGLConfigChooser(8, 8, 8, 8, 24, 0)
+            } catch (_: IllegalArgumentException) {
+                setEGLConfigChooser(true)
+            }
             setRenderer(renderer)
             renderMode = GLSurfaceView.RENDERMODE_CONTINUOUSLY
         }

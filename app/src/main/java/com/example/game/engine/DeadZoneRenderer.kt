@@ -15,6 +15,7 @@ import javax.microedition.khronos.egl.EGLConfig
 import javax.microedition.khronos.opengles.GL10
 import kotlin.math.PI
 import kotlin.math.cos
+import kotlin.math.exp
 import kotlin.math.sin
 import kotlin.random.Random
 
@@ -47,9 +48,13 @@ class DeadZoneRenderer(
     private var uSunDir = 0; private var uSunColor = 0; private var uSkyColor = 0
     private var uHorizonColor = 0; private var uGroundColor = 0; private var uFogColor = 0
     private var uFogDensity = 0; private var uWetness = 0; private var uAmbientBoost = 0
-    private var uTime = 0; private var uMatProps = 0
+    private var uTime = 0; private var uMatProps = 0; private var uTint = 0; private var uAlpha = 0
     private var uSpotOn = 0; private var uSpotPos = 0; private var uSpotDir = 0; private var uSpotColor = 0
     private var uFlashPos = 0; private var uFlashColor = 0; private var uFlashStrength = 0
+    // Cached sky & particle uniforms (avoids glGetUniformLocation string lookups every frame)
+    private var uSkyMvp = 0; private var uSkyZenith = 0; private var uSkyHorizon = 0
+    private var uSkySunDir = 0; private var uSkySunGlow = 0; private var uSkyLightning = 0
+    private var uParticleMvp = 0
 
     // Dynamic line/particle buffer
     private val maxDynVerts = 2800
@@ -63,8 +68,14 @@ class DeadZoneRenderer(
     private var aspect = 1.77f
     private var camFov = 56f
 
-    private var smoothCamX = 0f; private var smoothCamY = 3.2f; private var smoothCamZ = 19f
+    // Synchronized camera smoothing state (zero out-of-phase jitter!)
+    private var smoothPivotX = 0f; private var smoothPivotY = 1.52f; private var smoothPivotZ = 14f
+    private var smoothCamYaw = 0f; private var smoothCamPitch = 0.14f
+    private var smoothCamDist = 5.2f; private var smoothCamHeight = 2.02f; private var smoothRightOff = 0.58f
+    private var smoothAnimSpeed = 0f; private var smoothTorsoPitch = 0f
     private var camInitialized = false
+    private val camPosArr = FloatArray(3)
+    private val lookAtArr = FloatArray(3)
     private var menuOrbitAngle = 0f
     private var drawCalls = 0
 
@@ -95,6 +106,8 @@ class DeadZoneRenderer(
         uAmbientBoost = GLES30.glGetUniformLocation(worldProgram, "uAmbientBoost")
         uTime = GLES30.glGetUniformLocation(worldProgram, "uTime")
         uMatProps = GLES30.glGetUniformLocation(worldProgram, "uMatProps")
+        uTint = GLES30.glGetUniformLocation(worldProgram, "uTint")
+        uAlpha = GLES30.glGetUniformLocation(worldProgram, "uAlpha")
         uSpotOn = GLES30.glGetUniformLocation(worldProgram, "uSpotOn")
         uSpotPos = GLES30.glGetUniformLocation(worldProgram, "uSpotPos")
         uSpotDir = GLES30.glGetUniformLocation(worldProgram, "uSpotDir")
@@ -102,6 +115,14 @@ class DeadZoneRenderer(
         uFlashPos = GLES30.glGetUniformLocation(worldProgram, "uFlashPos")
         uFlashColor = GLES30.glGetUniformLocation(worldProgram, "uFlashColor")
         uFlashStrength = GLES30.glGetUniformLocation(worldProgram, "uFlashStrength")
+
+        uSkyMvp = GLES30.glGetUniformLocation(skyProgram, "uMVP")
+        uSkyZenith = GLES30.glGetUniformLocation(skyProgram, "uZenithColor")
+        uSkyHorizon = GLES30.glGetUniformLocation(skyProgram, "uHorizonColor")
+        uSkySunDir = GLES30.glGetUniformLocation(skyProgram, "uSunDir")
+        uSkySunGlow = GLES30.glGetUniformLocation(skyProgram, "uSunGlowColor")
+        uSkyLightning = GLES30.glGetUniformLocation(skyProgram, "uLightning")
+        uParticleMvp = GLES30.glGetUniformLocation(particleProgram, "uMVP")
 
         textures = TextureManager(context)
         textures.loadAll()
@@ -151,7 +172,7 @@ class DeadZoneRenderer(
         lastFrameNs = now
         drawCalls = 0
 
-        sim.step(dt)
+        sim.stepFixed(dt)
         animTime += dt
 
         val gfx = sim.settings.graphicsPreset
@@ -159,49 +180,73 @@ class DeadZoneRenderer(
         val targetFov = when {
             sim.activeVehicle != null -> 64f
             sim.isAiming -> 38f
-            sim.isSprinting -> 62f
+            sim.isSprinting && sim.moveSpeed > 2.5f -> 62f
             else -> 56f
         }
-        camFov += (targetFov - camFov) * (dt * 9f).coerceAtMost(1f)
-        Matrix.perspectiveM(projMatrix, 0, camFov, aspect, 0.35f, gfx.drawDistance)
+        camFov += (targetFov - camFov) * (1f - exp(-10f * dt))
+        // Higher near plane (0.55f) sharply improves 24-bit depth buffer precision across the open world
+        Matrix.perspectiveM(projMatrix, 0, camFov, aspect, 0.55f, gfx.drawDistance)
 
-        val camPos: FloatArray
-        val lookAt: FloatArray
         if (sim.inputPaused) {
             menuOrbitAngle += dt * 0.14f
-            camPos = floatArrayOf(sin(menuOrbitAngle) * 26f, 8.5f, cos(menuOrbitAngle) * 26f - 6f)
-            lookAt = floatArrayOf(0f, 3.2f, -18f)
+            camPosArr[0] = sin(menuOrbitAngle) * 26f
+            camPosArr[1] = 8.5f
+            camPosArr[2] = cos(menuOrbitAngle) * 26f - 6f
+            lookAtArr[0] = 0f; lookAtArr[1] = 3.2f; lookAtArr[2] = -18f
+            camInitialized = false
         } else {
-            val distBack = if (sim.activeVehicle != null) 9.8f else if (sim.isAiming) 2.75f else 5.2f
-            val camHeight = if (sim.activeVehicle != null) 3.4f else if (sim.isCrouching) 1.58f else 2.02f
-            val rightOff = if (sim.activeVehicle != null) 0f else if (sim.isAiming) 0.78f else 0.58f
-            val shake = sim.screenShake * 0.40f
-            val yaw = sim.camYaw
-            val pitch = (sim.camPitch - sim.recoilKick).coerceIn(-0.40f, 0.70f)
-            val hBack = cos(pitch) * distBack
-            val vBack = sin(pitch) * distBack
-
-            val targetX = sim.playerX + sin(yaw) * hBack + cos(yaw) * rightOff + (Random.nextFloat() - 0.5f) * shake
-            val targetY = (sim.playerY + camHeight + vBack + (Random.nextFloat() - 0.5f) * shake).coerceAtLeast(0.85f)
-            val targetZ = sim.playerZ + cos(yaw) * hBack - sin(yaw) * rightOff
+            val targetDist = if (sim.activeVehicle != null) 9.8f else if (sim.isAiming) 2.75f else 5.2f
+            val targetHeight = if (sim.activeVehicle != null) 3.1f else if (sim.isCrouching) 1.50f else 1.88f
+            val targetRight = if (sim.activeVehicle != null) 0f else if (sim.isAiming) 0.78f else 0.56f
+            val targetPivotY = sim.playerY + (if (sim.isCrouching) 1.12f else 1.48f)
 
             if (!camInitialized) {
-                smoothCamX = targetX; smoothCamY = targetY; smoothCamZ = targetZ
+                smoothPivotX = sim.playerX; smoothPivotY = targetPivotY; smoothPivotZ = sim.playerZ
+                smoothCamYaw = sim.camYaw; smoothCamPitch = sim.camPitch
+                smoothCamDist = targetDist; smoothCamHeight = targetHeight; smoothRightOff = targetRight
                 camInitialized = true
             } else {
-                val follow = (dt * 14f).coerceAtMost(1f)
-                smoothCamX += (targetX - smoothCamX) * follow
-                smoothCamY += (targetY - smoothCamY) * follow
-                smoothCamZ += (targetZ - smoothCamZ) * follow
+                val followT = 1f - exp(-16f * dt)
+                val rotT = 1f - exp(-22f * dt)
+                val modeT = 1f - exp(-10f * dt)
+                smoothPivotX += (sim.playerX - smoothPivotX) * followT
+                smoothPivotY += (targetPivotY - smoothPivotY) * followT
+                smoothPivotZ += (sim.playerZ - smoothPivotZ) * followT
+                smoothCamYaw = lerpAngleRad(smoothCamYaw, sim.camYaw, rotT)
+                smoothCamPitch += (sim.camPitch - smoothCamPitch) * rotT
+                smoothCamDist += (targetDist - smoothCamDist) * modeT
+                smoothCamHeight += (targetHeight - smoothCamHeight) * modeT
+                smoothRightOff += (targetRight - smoothRightOff) * modeT
             }
 
-            camPos = floatArrayOf(smoothCamX, smoothCamY, smoothCamZ)
-            lookAt = floatArrayOf(
-                sim.playerX - sin(yaw) * 18f + cos(yaw) * (rightOff * 0.5f),
-                sim.playerY + (if (sim.isCrouching) 1.15f else 1.52f) - sin(pitch) * 14f,
-                sim.playerZ - cos(yaw) * 18f - sin(yaw) * (rightOff * 0.5f)
-            )
+            // Compute BOTH camera position and lookAt from the SAME smoothed pivot & angles (kills jitter!)
+            val pitch = (smoothCamPitch - sim.recoilKick).coerceIn(-0.40f, 0.70f)
+            val yaw = smoothCamYaw
+            val hBack = cos(pitch) * smoothCamDist
+            val vBack = sin(pitch) * smoothCamDist
+            val shoulderX = smoothPivotX + cos(yaw) * smoothRightOff
+            val shoulderZ = smoothPivotZ - sin(yaw) * smoothRightOff
+            val idealX = shoulderX + sin(yaw) * hBack
+            val idealY = (smoothPivotY + (smoothCamHeight - 1.48f) + vBack).coerceAtLeast(0.88f)
+            val idealZ = shoulderZ + cos(yaw) * hBack
+
+            // Prevent camera clipping inside buildings/walls
+            val (colX, colY, colZ) = sim.resolveCameraCollision(shoulderX, smoothPivotY + 0.15f, shoulderZ, idealX, idealY, idealZ)
+
+            // Smooth deterministic trauma shake applied AFTER collision & follow smoothing
+            val shakeAmt = sim.screenShake * 0.18f
+            val shakeX = sin(animTime * 57f) * shakeAmt
+            val shakeY = cos(animTime * 49f) * shakeAmt * 0.7f
+
+            camPosArr[0] = colX + shakeX
+            camPosArr[1] = (colY + shakeY).coerceAtLeast(0.85f)
+            camPosArr[2] = colZ
+            lookAtArr[0] = shoulderX - sin(yaw) * 18f
+            lookAtArr[1] = smoothPivotY - sin(pitch) * 14f
+            lookAtArr[2] = shoulderZ - cos(yaw) * 18f
         }
+        val camPos = camPosArr
+        val lookAt = lookAtArr
 
         Matrix.setLookAtM(viewMatrix, 0, camPos[0], camPos[1], camPos[2], lookAt[0], lookAt[1], lookAt[2], 0f, 1f, 0f)
         Matrix.multiplyMM(vpMatrix, 0, projMatrix, 0, viewMatrix, 0)
@@ -240,7 +285,8 @@ class DeadZoneRenderer(
 
         GLES30.glClear(GLES30.GL_COLOR_BUFFER_BIT or GLES30.GL_DEPTH_BUFFER_BIT)
 
-        // 1. Sky Dome
+        // 1. Sky Dome (opaque depth-write off, blending off)
+        GLES30.glDisable(GLES30.GL_BLEND)
         GLES30.glDisable(GLES30.GL_CULL_FACE)
         GLES30.glDepthMask(false)
         GLES30.glUseProgram(skyProgram)
@@ -248,19 +294,21 @@ class DeadZoneRenderer(
         Matrix.translateM(modelMatrix, 0, camPos[0], camPos[1], camPos[2])
         Matrix.scaleM(modelMatrix, 0, gfx.drawDistance * 0.85f, gfx.drawDistance * 0.85f, gfx.drawDistance * 0.85f)
         Matrix.multiplyMM(mvpMatrix, 0, vpMatrix, 0, modelMatrix, 0)
-        GLES30.glUniformMatrix4fv(GLES30.glGetUniformLocation(skyProgram, "uMVP"), 1, false, mvpMatrix, 0)
-        GLES30.glUniform3f(GLES30.glGetUniformLocation(skyProgram, "uZenithColor"), zenithR, zenithG, zenithB)
-        GLES30.glUniform3f(GLES30.glGetUniformLocation(skyProgram, "uHorizonColor"), horizonR, horizonG, horizonB)
-        GLES30.glUniform3f(GLES30.glGetUniformLocation(skyProgram, "uSunDir"), sunX, sunY, sunZ)
-        GLES30.glUniform3f(GLES30.glGetUniformLocation(skyProgram, "uSunGlowColor"), 1.0f, 0.66f + dayFactor * 0.18f, 0.34f + dayFactor * 0.28f)
-        GLES30.glUniform1f(GLES30.glGetUniformLocation(skyProgram, "uLightning"), sim.lightningFlash)
+        GLES30.glUniformMatrix4fv(uSkyMvp, 1, false, mvpMatrix, 0)
+        GLES30.glUniform3f(uSkyZenith, zenithR, zenithG, zenithB)
+        GLES30.glUniform3f(uSkyHorizon, horizonR, horizonG, horizonB)
+        GLES30.glUniform3f(uSkySunDir, sunX, sunY, sunZ)
+        GLES30.glUniform3f(uSkySunGlow, 1.0f, 0.66f + dayFactor * 0.18f, 0.34f + dayFactor * 0.28f)
+        GLES30.glUniform1f(uSkyLightning, sim.lightningFlash)
         skyDome.draw(); drawCalls++
         GLES30.glDepthMask(true)
         GLES30.glEnable(GLES30.GL_CULL_FACE)
 
-        // 2. World PBR Shader Uniforms
+        // 2. World PBR Shader Uniforms (opaque pass — GL_BLEND stays off for stability & speed)
         GLES30.glUseProgram(worldProgram)
         GLES30.glUniform1i(uTex, 0)
+        GLES30.glUniform3f(uTint, 1f, 1f, 1f)
+        GLES30.glUniform1f(uAlpha, 1f)
         GLES30.glUniform3f(uCamPos, camPos[0], camPos[1], camPos[2])
         GLES30.glUniform3f(uSunDir, sunX, sunY, sunZ)
         GLES30.glUniform3f(uSunColor, sunR, sunG, sunB.coerceAtLeast(0.32f))
@@ -315,27 +363,29 @@ class DeadZoneRenderer(
             if (mat == WorldMaterial.FOLIAGE) GLES30.glEnable(GLES30.GL_CULL_FACE)
         }
 
-        // 3. Articulated Characters wearing Cloth Fabric Weave!
+        // 3. Articulated Characters wearing Cloth Fabric Weave (smooth blended stride & lean)
         textures.bind(WorldMaterial.CLOTH)
         GLES30.glUniform3f(uMatProps, 0.04f, 0.82f, 3.0f)
+        GLES30.glUniform3f(uTint, 1f, 1f, 1f)
+        GLES30.glUniform1f(uAlpha, 1f)
+
+        val targetAnimSpeed = (sim.moveSpeed / 6.5f).coerceIn(0f, 1.25f)
+        smoothAnimSpeed += (targetAnimSpeed - smoothAnimSpeed) * (1f - exp(-12f * dt))
+        val targetTorsoPitch = when {
+            sim.isSliding -> -28f
+            sim.isReloading -> -12f
+            sim.recoilKick > 0.02f -> sim.recoilKick * 48f
+            sim.isSprinting && smoothAnimSpeed > 0.2f -> 10f
+            else -> sin(animTime * 2.2f) * 1.4f // idle breathing
+        }
+        smoothTorsoPitch += (targetTorsoPitch - smoothTorsoPitch) * (1f - exp(-14f * dt))
 
         if (sim.activeVehicle == null) {
             val yawDeg = sim.playerYaw * 180f / PI.toFloat()
-            val speedNorm = (sim.moveSpeed / 6.5f).coerceIn(0f, 1.25f)
-            val strideDeg = sin(sim.walkCycle) * 28f * speedNorm
-            val bobY = kotlin.math.abs(sin(sim.walkCycle)) * 0.055f * speedNorm
+            val strideDeg = sin(sim.walkCycle) * 28f * smoothAnimSpeed
+            val bobY = kotlin.math.abs(sin(sim.walkCycle)) * 0.048f * smoothAnimSpeed
             val crouchScaleY = if (sim.isCrouching) 0.78f else 1.0f
-            val torsoPitch = when {
-                sim.isSliding -> -28f
-                sim.isReloading -> -12f
-                sim.recoilKick > 0.02f -> sim.recoilKick * 48f
-                sim.isSprinting && speedNorm > 0.2f -> 10f
-                else -> sin(animTime * 2.2f) * 1.4f // idle breathing
-            }
-            drawArticulatedRig(survivorRig, sim.playerX, sim.playerY + bobY, sim.playerZ, yawDeg, torsoPitch, strideDeg, 1f, crouchScaleY, 1f, 0f)
-            textures.bind(WorldMaterial.SOLID)
-            drawGroundShadow(sim.playerX, sim.playerZ, 0.92f)
-            textures.bind(WorldMaterial.CLOTH)
+            drawArticulatedRig(survivorRig, sim.playerX, sim.playerY + bobY, sim.playerZ, yawDeg, smoothTorsoPitch, strideDeg, 1f, crouchScaleY, 1f, 0f)
         }
 
         for (z in sim.zombies) {
@@ -376,9 +426,8 @@ class DeadZoneRenderer(
             drawEntityMesh(mesh, v.x, 0f, v.z, yawDeg, 0f, 1f, 1f, 1f)
         }
 
-        // Props (barrels, loot crates, campfires, grenades)
+        // Props (barrels, loot crates, campfires, grenades) — properly tinted via uTint (no VAO corruption!)
         GLES30.glUniform3f(uMatProps, 0.35f, 0.45f, 0.0f)
-        GLES30.glDisableVertexAttribArray(3)
         for (b in sim.barrels) {
             if (!b.alive || distSq(b.x, b.z, camPos[0], camPos[2]) > maxDistSq) continue
             drawUnitBox(b.x, 0.55f, b.z, 0.68f, 1.1f, 0.68f, 0f, 0.84f, 0.16f, 0.14f)
@@ -397,12 +446,36 @@ class DeadZoneRenderer(
         for (g in sim.grenades) {
             drawUnitBox(g.x, g.y, g.z, 0.26f, 0.26f, 0.26f, animTime * 220f, 0.34f, 0.44f, 0.26f)
         }
-        GLES30.glEnableVertexAttribArray(3)
 
-        // 5. Tracers, flares, rain streaks, blood & explosion particles
+        // 4b. Dedicated alpha-blended shadow pass with polygon offset (ZERO Z-fighting!)
+        GLES30.glEnable(GLES30.GL_BLEND)
+        GLES30.glEnable(GLES30.GL_POLYGON_OFFSET_FILL)
+        GLES30.glPolygonOffset(-2f, -2f)
+        GLES30.glDepthMask(false)
+        textures.bind(WorldMaterial.SOLID)
+        GLES30.glUniform3f(uMatProps, 0f, 1f, 4.0f) // fast flat shadow mode
+        GLES30.glUniform3f(uTint, 0.04f, 0.05f, 0.07f)
+        GLES30.glUniform1f(uAlpha, 0.36f)
+        Matrix.setIdentityM(modelMatrix, 0)
+        Matrix.multiplyMM(mvpMatrix, 0, vpMatrix, 0, modelMatrix, 0)
+        GLES30.glUniformMatrix4fv(uMVP, 1, false, mvpMatrix, 0)
+        GLES30.glUniformMatrix4fv(uModel, 1, false, modelMatrix, 0)
+        if (worldData.shadowMesh.vertexCount > 0) {
+            worldData.shadowMesh.draw(); drawCalls++
+        }
+        if (sim.activeVehicle == null) {
+            drawUnitBox(sim.playerX + 0.30f, 0.12f, sim.playerZ + 0.14f, 1.05f, 0.01f, 1.25f, 22f, 0.04f, 0.05f, 0.07f, 0.42f)
+        }
+        GLES30.glUniform3f(uTint, 1f, 1f, 1f)
+        GLES30.glUniform1f(uAlpha, 1f)
+        GLES30.glDisable(GLES30.GL_POLYGON_OFFSET_FILL)
+
+        // 5. Tracers, flares, rain streaks, blood & explosion particles (depth write off)
         drawDynamicEffects(camPos)
+        GLES30.glDepthMask(true)
+        GLES30.glDisable(GLES30.GL_BLEND)
 
-        // Report real draw-call telemetry to profiler!
+        // Report real draw-call telemetry to profiler
         sim.lastDrawCalls = drawCalls
     }
 
@@ -457,18 +530,14 @@ class DeadZoneRenderer(
         mesh.draw(); drawCalls++
     }
 
-    private fun drawGroundShadow(x: Float, z: Float, size: Float) {
-        GLES30.glDisableVertexAttribArray(3)
-        drawUnitBox(x + 0.35f, 0.08f, z + 0.15f, size * 1.15f, 0.02f, size * 1.35f, 22f, 0.06f, 0.07f, 0.08f)
-        GLES30.glEnableVertexAttribArray(3)
-    }
-
     private fun drawUnitBox(
         x: Float, y: Float, z: Float,
         sx: Float, sy: Float, sz: Float,
-        yawDeg: Float, r: Float, g: Float, b: Float
+        yawDeg: Float, r: Float, g: Float, b: Float,
+        alpha: Float = 1f
     ) {
-        GLES30.glVertexAttrib3f(3, r, g, b)
+        GLES30.glUniform3f(uTint, r, g, b)
+        GLES30.glUniform1f(uAlpha, alpha)
         Matrix.setIdentityM(modelMatrix, 0)
         Matrix.translateM(modelMatrix, 0, x, y, z)
         if (yawDeg != 0f) Matrix.rotateM(modelMatrix, 0, yawDeg, 0f, 1f, 0f)
@@ -529,7 +598,7 @@ class DeadZoneRenderer(
         dynBuffer.put(dynData, 0, count * 7)
         dynBuffer.position(0)
         GLES30.glUseProgram(particleProgram)
-        GLES30.glUniformMatrix4fv(GLES30.glGetUniformLocation(particleProgram, "uMVP"), 1, false, vpMatrix, 0)
+        GLES30.glUniformMatrix4fv(uParticleMvp, 1, false, vpMatrix, 0)
         GLES30.glBindVertexArray(dynVao)
         GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, dynVbo)
         GLES30.glBufferSubData(GLES30.GL_ARRAY_BUFFER, 0, count * 7 * 4, dynBuffer)
@@ -544,4 +613,11 @@ class DeadZoneRenderer(
     }
 
     private fun lerp(a: Float, b: Float, t: Float): Float = a + (b - a) * t.coerceIn(0f, 1f)
+
+    private fun lerpAngleRad(a: Float, b: Float, t: Float): Float {
+        var diff = (b - a) % (2f * PI.toFloat())
+        if (diff > PI) diff -= 2f * PI.toFloat()
+        if (diff < -PI) diff += 2f * PI.toFloat()
+        return a + diff * t.coerceIn(0f, 1f)
+    }
 }

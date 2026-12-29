@@ -3,7 +3,6 @@ package com.example.game.ui
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
@@ -22,7 +21,9 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.PointerId
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
@@ -35,6 +36,21 @@ import com.example.ui.theme.DzTextPrimary
 import com.example.ui.theme.RajdhaniFamily
 import kotlin.math.hypot
 
+/**
+ * Computes dead-zone-filtered, radially normalized joystick output in [-1, 1].
+ * Exposed internally so unit tests can verify dead-zone and diagonal stability.
+ */
+internal fun mapJoystickVector(dx: Float, dy: Float, maxRadius: Float, deadZone: Float = 0.12f): Pair<Float, Float> {
+    if (maxRadius <= 0f) return 0f to 0f
+    val dist = hypot(dx, dy)
+    val norm = (dist / maxRadius).coerceIn(0f, 1f)
+    if (norm <= deadZone || dist < 0.001f) return 0f to 0f
+    val scaled = ((norm - deadZone) / (1f - deadZone)).coerceIn(0f, 1f)
+    val nx = dx / dist
+    val ny = dy / dist
+    return (nx * scaled) to (-ny * scaled)
+}
+
 @Composable
 fun VirtualJoystick(
     modifier: Modifier = Modifier,
@@ -46,35 +62,42 @@ fun VirtualJoystick(
     Box(
         modifier = modifier
             .size(size)
-            .pointerInput(Unit) {
-                val maxRadius = size.toPx() * 0.36f
-                detectDragGestures(
-                    onDragStart = { start ->
-                        val center = Offset(size.toPx() / 2f, size.toPx() / 2f)
-                        val delta = start - center
-                        val dist = hypot(delta.x, delta.y).coerceAtLeast(1f)
-                        val clamped = if (dist > maxRadius) delta * (maxRadius / dist) else delta
-                        knobOffset = clamped
-                        onMove(clamped.x / maxRadius, -clamped.y / maxRadius)
-                    },
-                    onDragEnd = {
-                        knobOffset = Offset.Zero
-                        onMove(0f, 0f)
-                    },
-                    onDragCancel = {
-                        knobOffset = Offset.Zero
-                        onMove(0f, 0f)
-                    },
-                    onDrag = { change, _ ->
-                        change.consume()
-                        val center = Offset(size.toPx() / 2f, size.toPx() / 2f)
-                        val delta = change.position - center
-                        val dist = hypot(delta.x, delta.y).coerceAtLeast(1f)
-                        val clamped = if (dist > maxRadius) delta * (maxRadius / dist) else delta
-                        knobOffset = clamped
-                        onMove(clamped.x / maxRadius, -clamped.y / maxRadius)
+            .pointerInput(size) {
+                val maxRadius = size.toPx() * 0.38f
+                val center = Offset(size.toPx() / 2f, size.toPx() / 2f)
+                awaitPointerEventScope {
+                    var activePointerId: PointerId? = null
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        if (activePointerId == null) {
+                            val down = event.changes.firstOrNull { it.pressed && !it.previousPressed && !it.isConsumed }
+                            if (down != null) {
+                                activePointerId = down.id
+                                down.consume()
+                                val delta = down.position - center
+                                val dist = hypot(delta.x, delta.y).coerceAtLeast(0.001f)
+                                knobOffset = if (dist > maxRadius) delta * (maxRadius / dist) else delta
+                                val (mx, my) = mapJoystickVector(delta.x, delta.y, maxRadius)
+                                onMove(mx, my)
+                            }
+                        } else {
+                            val tracked = event.changes.firstOrNull { it.id == activePointerId }
+                            if (tracked == null || !tracked.pressed) {
+                                tracked?.consume()
+                                activePointerId = null
+                                knobOffset = Offset.Zero
+                                onMove(0f, 0f)
+                            } else {
+                                tracked.consume()
+                                val delta = tracked.position - center
+                                val dist = hypot(delta.x, delta.y).coerceAtLeast(0.001f)
+                                knobOffset = if (dist > maxRadius) delta * (maxRadius / dist) else delta
+                                val (mx, my) = mapJoystickVector(delta.x, delta.y, maxRadius)
+                                onMove(mx, my)
+                            }
+                        }
                     }
-                )
+                }
             }
             .testTag("virtual_joystick"),
         contentAlignment = Alignment.Center
@@ -123,8 +146,9 @@ fun TacticalActionButton(
                 awaitPointerEventScope {
                     while (true) {
                         val event = awaitPointerEvent()
-                        if (event.changes.any { it.pressed && !it.previousPressed }) {
-                            event.changes.forEach { it.consume() }
+                        val tap = event.changes.firstOrNull { it.pressed && !it.previousPressed && !it.isConsumed }
+                        if (tap != null) {
+                            tap.consume()
                             onClick()
                         }
                     }
@@ -159,12 +183,31 @@ fun HoldFireButton(
             .border(2.5.dp, if (pressed) DzTextPrimary else accent, CircleShape)
             .pointerInput(Unit) {
                 awaitPointerEventScope {
+                    var activePointerId: PointerId? = null
                     while (true) {
                         val event = awaitPointerEvent()
-                        val isDown = event.changes.any { it.pressed }
-                        if (isDown != pressed) {
-                            pressed = isDown
-                            onPressChanged(isDown)
+                        if (activePointerId == null) {
+                            val down = event.changes.firstOrNull { it.pressed && !it.previousPressed && !it.isConsumed }
+                            if (down != null) {
+                                activePointerId = down.id
+                                down.consume()
+                                if (!pressed) {
+                                    pressed = true
+                                    onPressChanged(true)
+                                }
+                            }
+                        } else {
+                            val tracked = event.changes.firstOrNull { it.id == activePointerId }
+                            if (tracked == null || !tracked.pressed) {
+                                tracked?.consume()
+                                activePointerId = null
+                                if (pressed) {
+                                    pressed = false
+                                    onPressChanged(false)
+                                }
+                            } else {
+                                tracked.consume()
+                            }
                         }
                     }
                 }

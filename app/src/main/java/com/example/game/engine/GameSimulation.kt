@@ -19,6 +19,7 @@ import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.atan2
 import kotlin.math.cos
+import kotlin.math.exp
 import kotlin.math.hypot
 import kotlin.math.sin
 import kotlin.math.sqrt
@@ -104,13 +105,19 @@ class GameSimulation(
     @Volatile var playerX = 0f
     @Volatile var playerY = 0f
     @Volatile var playerZ = 14f
+    @Volatile var playerVx = 0f
     @Volatile var playerVy = 0f
+    @Volatile var playerVz = 0f
     @Volatile var playerYaw = 0f // facing North (-Z) down ruined city boulevard
     @Volatile var camPitch = 0.14f
     @Volatile var camYaw = 0f
     @Volatile var moveSpeed = 0f
     @Volatile var walkCycle = 0f
     @Volatile var isGrounded = true
+    private var physicsAccum = 0f
+    private val camDragLock = Any()
+    private var pendingYawDelta = 0f
+    private var pendingPitchDelta = 0f
     @Volatile var isCrouching = false
     @Volatile var isSprinting = false
     @Volatile var isSliding = false
@@ -239,8 +246,11 @@ class GameSimulation(
     }
 
     fun startNewGame() {
-        playerX = 0f; playerY = 0f; playerZ = 14f; playerVy = 0f
+        playerX = 0f; playerY = 0f; playerZ = 14f
+        playerVx = 0f; playerVy = 0f; playerVz = 0f
+        moveSpeed = 0f; walkCycle = 0f; physicsAccum = 0f
         playerYaw = 0f; camYaw = 0f; camPitch = 0.14f
+        synchronized(camDragLock) { pendingYawDelta = 0f; pendingPitchDelta = 0f }
         activeVehicle = null
         health = 100f; stamina = 100f; hunger = 100f; thirst = 100f
         flashlightOn = false; flashlightBattery = 100f
@@ -395,17 +405,44 @@ class GameSimulation(
         showBanner("APEX BOSS: PATIENT ZERO", 4.5f)
     }
 
-    fun step(rawDt: Float) {
+    fun stepFixed(rawDt: Float) {
+        if (inputPaused || playerDead) return
+        val clampedDt = rawDt.coerceIn(0.001f, 0.05f)
+        lastFrameTimeMs = lastFrameTimeMs * 0.88f + (rawDt * 1000f).coerceIn(1f, 200f) * 0.12f
+        footFpsSmoothed = footFpsSmoothed * 0.9f + (1f / clampedDt).coerceAtMost(120f) * 0.1f
+
+        // Consume UI-thread camera drag deltas once per frame before sub-stepping
+        consumePendingCameraDrag()
+
+        val fixedDt = 1f / 60f
+        physicsAccum = (physicsAccum + clampedDt).coerceAtMost(fixedDt * 4f)
+        var steps = 0
+        while (physicsAccum >= fixedDt && steps < 4) {
+            step(fixedDt, updateMetrics = false)
+            physicsAccum -= fixedDt
+            steps++
+        }
+        // Keep sub-frame remainder responsive even on very high refresh rates
+        if (steps == 0) {
+            step(clampedDt, updateMetrics = false)
+            physicsAccum = 0f
+        }
+    }
+
+    fun step(rawDt: Float, updateMetrics: Boolean = true) {
         if (inputPaused || playerDead) return
         val dt = rawDt.coerceIn(0.001f, 0.05f)
-        lastFrameTimeMs = lastFrameTimeMs * 0.88f + (rawDt * 1000f).coerceIn(1f, 200f) * 0.12f
-        footFpsSmoothed = footFpsSmoothed * 0.9f + (1f / dt).coerceAtMost(120f) * 0.1f
+        if (updateMetrics) {
+            lastFrameTimeMs = lastFrameTimeMs * 0.88f + (rawDt * 1000f).coerceIn(1f, 200f) * 0.12f
+            footFpsSmoothed = footFpsSmoothed * 0.9f + (1f / dt).coerceAtMost(120f) * 0.1f
+            consumePendingCameraDrag()
+        }
 
-        // Timers
+        // Frame-rate-independent decay timers
         fireCooldown = (fireCooldown - dt).coerceAtLeast(0f)
         meleeSwingTimer = (meleeSwingTimer - dt).coerceAtLeast(0f)
-        recoilKick *= (1f - dt * 11f).coerceAtLeast(0f)
-        screenShake *= (1f - dt * 9f).coerceAtLeast(0f)
+        recoilKick *= exp(-11f * dt)
+        screenShake *= exp(-9f * dt)
         hitMarkerAlpha = (hitMarkerAlpha - dt * 3.8f).coerceAtLeast(0f)
         damageFlashAlpha = (damageFlashAlpha - dt * 2.4f).coerceAtLeast(0f)
         flashStrength = (flashStrength - dt * 14f).coerceAtLeast(0f)
@@ -509,16 +546,31 @@ class GameSimulation(
         val rightX = cos(camYaw)
         val rightZ = -sin(camYaw)
 
-        var desiredX = rightX * inputMoveX + fwdX * inputMoveY
-        var desiredZ = rightZ * inputMoveX + fwdZ * inputMoveY
-        val mag = hypot(desiredX, desiredZ)
+        // Apply dead-zone and normalize diagonal input smoothly
+        val rawInX = inputMoveX.coerceIn(-1f, 1f)
+        val rawInY = inputMoveY.coerceIn(-1f, 1f)
+        val inMag = hypot(rawInX, rawInY)
+        val normInX: Float
+        val normInY: Float
+        if (inMag > 0.08f) {
+            val clampedMag = inMag.coerceAtMost(1f)
+            normInX = (rawInX / inMag) * clampedMag
+            normInY = (rawInY / inMag) * clampedMag
+        } else {
+            normInX = 0f
+            normInY = 0f
+        }
+
+        val desiredDirX = rightX * normInX + fwdX * normInY
+        val desiredDirZ = rightZ * normInX + fwdZ * normInY
+        val mag = hypot(desiredDirX, desiredDirZ).coerceAtMost(1f)
 
         if (isSliding) {
             slideTimer -= dt
             if (slideTimer <= 0f) isSliding = false
         }
 
-        var speed = when {
+        val targetSpeed = when {
             isSliding -> 11.5f
             isAiming -> 3.6f
             isCrouching -> 3.4f
@@ -533,29 +585,52 @@ class GameSimulation(
             stamina = (stamina + dt * 14f).coerceAtMost(100f)
         }
 
-        if (mag > 0.05f || isSliding) {
-            if (!isSliding) {
-                desiredX /= mag
-                desiredZ /= mag
-            } else {
-                desiredX = -sin(playerYaw)
-                desiredZ = -cos(playerYaw)
-            }
-            val moveAmt = speed * mag.coerceIn(if (isSliding) 1f else 0f, 1f) * dt
-            moveWithCollisions(desiredX * moveAmt, desiredZ * moveAmt, 0.55f)
-            moveSpeed = speed * mag.coerceIn(0f, 1f)
-            walkCycle += dt * (if (isSprinting) 13.5f else 8.5f) * mag.coerceAtLeast(0.4f)
-
-            val targetYaw = if (isAiming || inputFiring) camYaw else atan2(-desiredX, -desiredZ)
-            playerYaw = lerpAngle(playerYaw, targetYaw, dt * 12f)
+        // Smooth acceleration & deceleration (zero instant velocity snapping!)
+        val targetVx: Float
+        val targetVz: Float
+        if (isSliding) {
+            targetVx = -sin(playerYaw) * targetSpeed
+            targetVz = -cos(playerYaw) * targetSpeed
+        } else if (mag > 0.05f) {
+            targetVx = (desiredDirX / mag) * targetSpeed * mag
+            targetVz = (desiredDirZ / mag) * targetSpeed * mag
         } else {
-            moveSpeed = 0f
-            if (isAiming || inputFiring) {
-                playerYaw = lerpAngle(playerYaw, camYaw, dt * 14f)
-            }
+            targetVx = 0f
+            targetVz = 0f
         }
 
-        // Gravity & jumping
+        val accelRate = if (mag > 0.05f || isSliding) 13.5f else 15.0f
+        val blend = 1f - exp(-accelRate * dt)
+        playerVx += (targetVx - playerVx) * blend
+        playerVz += (targetVz - playerVz) * blend
+
+        // Kill tiny residual drift when stopped
+        if (mag <= 0.05f && !isSliding && hypot(playerVx, playerVz) < 0.04f) {
+            playerVx = 0f
+            playerVz = 0f
+        }
+
+        val prevX = playerX
+        val prevZ = playerZ
+        moveWithCollisions(playerVx * dt, playerVz * dt, 0.55f)
+        val actualSpeed = hypot(playerX - prevX, playerZ - prevZ) / dt
+        moveSpeed = actualSpeed
+
+        // Tie walkCycle strictly to real displacement so boots never slide on ground
+        if (actualSpeed > 0.12f && isGrounded) {
+            val strideFreq = if (isSprinting) 1.55f else 1.45f
+            walkCycle += actualSpeed * strideFreq * dt
+        }
+
+        // Synchronized smooth player facing rotation
+        if (isAiming || inputFiring) {
+            playerYaw = lerpAngle(playerYaw, camYaw, 1f - exp(-18f * dt))
+        } else if (mag > 0.08f && !isSliding) {
+            val moveYaw = atan2(-desiredDirX, -desiredDirZ)
+            playerYaw = lerpAngle(playerYaw, moveYaw, 1f - exp(-12f * dt))
+        }
+
+        // Gravity & jumping (cleanly grounded at y=0)
         if (!isGrounded) {
             playerVy -= 21f * dt
             playerY += playerVy * dt
@@ -564,6 +639,9 @@ class GameSimulation(
                 playerVy = 0f
                 isGrounded = true
             }
+        } else {
+            playerY = 0f
+            playerVy = 0f
         }
     }
 
@@ -622,10 +700,88 @@ class GameSimulation(
     }
 
     private fun moveWithCollisions(dx: Float, dz: Float, radius: Float) {
-        val tryX = (playerX + dx).coerceIn(-WorldRegions.PLAYABLE_LIMIT, WorldRegions.PLAYABLE_LIMIT)
-        if (!collidesWorld(tryX, playerZ, radius)) playerX = tryX
-        val tryZ = (playerZ + dz).coerceIn(-WorldRegions.PLAYABLE_LIMIT, WorldRegions.PLAYABLE_LIMIT)
-        if (!collidesWorld(playerX, tryZ, radius)) playerZ = tryZ
+        val (rx, rz) = resolveCirclePosition(playerX + dx, playerZ + dz, radius)
+        playerX = rx
+        playerZ = rz
+    }
+
+    /**
+     * Smooth circle-vs-AABB push-out solver: lets players, zombies & exiting passengers
+     * glide cleanly around building corners without snagging or clipping through walls.
+     */
+    fun resolveCirclePosition(startX: Float, startZ: Float, radius: Float): Pair<Float, Float> {
+        var x = startX.coerceIn(-WorldRegions.PLAYABLE_LIMIT, WorldRegions.PLAYABLE_LIMIT)
+        var z = startZ.coerceIn(-WorldRegions.PLAYABLE_LIMIT, WorldRegions.PLAYABLE_LIMIT)
+        repeat(2) {
+            for (c in colliders) {
+                val closestX = x.coerceIn(c.minX, c.maxX)
+                val closestZ = z.coerceIn(c.minZ, c.maxZ)
+                val dx = x - closestX
+                val dz = z - closestZ
+                val distSq = dx * dx + dz * dz
+                if (distSq < radius * radius) {
+                    if (distSq > 0.00001f) {
+                        val dist = sqrt(distSq)
+                        val push = radius - dist
+                        x += (dx / dist) * push
+                        z += (dz / dist) * push
+                    } else {
+                        // Center slipped inside AABB — push out along shallowest axis
+                        val pushLeft = abs(x - c.minX) + radius
+                        val pushRight = abs(c.maxX - x) + radius
+                        val pushBack = abs(z - c.minZ) + radius
+                        val pushFwd = abs(c.maxZ - z) + radius
+                        val m = minOf(pushLeft, pushRight, pushBack, pushFwd)
+                        when (m) {
+                            pushLeft -> x = c.minX - radius
+                            pushRight -> x = c.maxX + radius
+                            pushBack -> z = c.minZ - radius
+                            else -> z = c.maxZ + radius
+                        }
+                    }
+                }
+            }
+            x = x.coerceIn(-WorldRegions.PLAYABLE_LIMIT, WorldRegions.PLAYABLE_LIMIT)
+            z = z.coerceIn(-WorldRegions.PLAYABLE_LIMIT, WorldRegions.PLAYABLE_LIMIT)
+        }
+        return x to z
+    }
+
+    /**
+     * Ray-marched camera wall collision prevention so the third-person camera never clips inside buildings.
+     */
+    fun resolveCameraCollision(
+        pivotX: Float, pivotY: Float, pivotZ: Float,
+        idealX: Float, idealY: Float, idealZ: Float,
+        margin: Float = 0.48f
+    ): Triple<Float, Float, Float> {
+        val dx = idealX - pivotX
+        val dy = idealY - pivotY
+        val dz = idealZ - pivotZ
+        val steps = 10
+        var bestT = 1f
+        for (s in 1..steps) {
+            val t = s.toFloat() / steps
+            val sx = pivotX + dx * t
+            val sy = pivotY + dy * t
+            val sz = pivotZ + dz * t
+            var hit = false
+            for (c in colliders) {
+                if (sy < c.maxY + 0.35f && c.contains(sx, sz, margin)) {
+                    hit = true
+                    break
+                }
+            }
+            if (hit) {
+                bestT = ((s - 1).toFloat() / steps).coerceAtLeast(0.24f)
+                break
+            }
+        }
+        return Triple(
+            pivotX + dx * bestT,
+            (pivotY + dy * bestT).coerceAtLeast(0.85f),
+            pivotZ + dz * bestT
+        )
     }
 
     private fun collidesWorld(x: Float, z: Float, radius: Float): Boolean {
@@ -1057,12 +1213,12 @@ class GameSimulation(
                         mx /= ml; mz /= ml
                     }
                     val sp = z.type.speed * nightAggroMult
-                    val nx = z.x + mx * sp * dt
-                    val nz = z.z + mz * sp * dt
-                    if (!collidesWorld(nx, z.z, 0.45f * z.type.scale)) z.x = nx
-                    if (!collidesWorld(z.x, nz, 0.45f * z.type.scale)) z.z = nz
-                    z.yaw = atan2(-mx, -mz)
-                    z.animPhase += dt * sp * 1.9f
+                    val (zx, zz) = resolveCirclePosition(z.x + mx * sp * dt, z.z + mz * sp * dt, 0.45f * z.type.scale)
+                    val zDisp = hypot(zx - z.x, zz - z.z)
+                    z.x = zx; z.z = zz
+                    val targetZombieYaw = atan2(-mx, -mz)
+                    z.yaw = lerpAngle(z.yaw, targetZombieYaw, 1f - exp(-10f * dt))
+                    z.animPhase += zDisp * 1.9f
                 }
 
                 // Attack!
@@ -1338,8 +1494,15 @@ class GameSimulation(
     private fun exitVehicle() {
         val v = activeVehicle ?: return
         activeVehicle = null
-        playerX = v.x + cos(v.yaw) * (v.type.width * 0.9f + 0.8f)
-        playerZ = v.z - sin(v.yaw) * (v.type.width * 0.9f + 0.8f)
+        val (sx, sz) = resolveCirclePosition(
+            v.x + cos(v.yaw) * (v.type.width * 0.9f + 0.8f),
+            v.z - sin(v.yaw) * (v.type.width * 0.9f + 0.8f),
+            0.55f
+        )
+        playerX = sx
+        playerZ = sz
+        playerVx = 0f
+        playerVz = 0f
         v.speed = 0f
         pushHudSnapshot()
     }
@@ -1423,10 +1586,25 @@ class GameSimulation(
     }
 
     fun applyCameraDrag(dx: Float, dy: Float) {
-        val s = 0.0046f * settings.cameraSensitivity
-        camYaw -= dx * s
+        val s = 0.0042f * settings.cameraSensitivity
         val ySign = if (settings.invertY) -1f else 1f
-        camPitch = (camPitch + dy * s * ySign).coerceIn(-0.42f, 0.72f)
+        synchronized(camDragLock) {
+            pendingYawDelta -= dx * s
+            pendingPitchDelta += dy * s * ySign
+        }
+    }
+
+    private fun consumePendingCameraDrag() {
+        val dyaw: Float
+        val dpitch: Float
+        synchronized(camDragLock) {
+            dyaw = pendingYawDelta
+            dpitch = pendingPitchDelta
+            pendingYawDelta = 0f
+            pendingPitchDelta = 0f
+        }
+        if (dyaw != 0f) camYaw += dyaw
+        if (dpitch != 0f) camPitch = (camPitch + dpitch).coerceIn(-0.42f, 0.72f)
     }
 
     fun fastTravelToRegion(regionId: String) {

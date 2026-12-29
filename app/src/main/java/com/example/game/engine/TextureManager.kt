@@ -27,8 +27,15 @@ enum class WorldMaterial {
 
 class TextureManager(private val context: Context) {
     private val texIds = HashMap<WorldMaterial, Int>()
+    private var maxAnisotropy = 1f
 
     fun loadAll() {
+        val exts = GLES30.glGetString(GLES30.GL_EXTENSIONS) ?: ""
+        if (exts.contains("GL_EXT_texture_filter_anisotropic")) {
+            val out = FloatArray(1)
+            GLES30.glGetFloatv(GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT, out, 0)
+            maxAnisotropy = out[0].coerceIn(1f, 4f)
+        }
         val opts = BitmapFactory.Options().apply {
             inScaled = false
             inPreferredConfig = Bitmap.Config.ARGB_8888
@@ -69,6 +76,9 @@ class TextureManager(private val context: Context) {
             if (mipmap) GLES30.GL_LINEAR_MIPMAP_LINEAR else GLES30.GL_LINEAR
         )
         GLES30.glTexParameteri(GLES30.GL_TEXTURE_2D, GLES30.GL_TEXTURE_MAG_FILTER, GLES30.GL_LINEAR)
+        if (mipmap && maxAnisotropy > 1f) {
+            GLES30.glTexParameterf(GLES30.GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY_EXT, maxAnisotropy)
+        }
         GLUtils.texImage2D(GLES30.GL_TEXTURE_2D, 0, bmp, 0)
         if (mipmap) GLES30.glGenerateMipmap(GLES30.GL_TEXTURE_2D)
         return id[0]
@@ -275,5 +285,10 @@ class TextureManager(private val context: Context) {
         val ids = texIds.values.toIntArray()
         if (ids.isNotEmpty()) GLES30.glDeleteTextures(ids.size, ids, 0)
         texIds.clear()
+    }
+
+    companion object {
+        private const val GL_TEXTURE_MAX_ANISOTROPY_EXT = 0x84FE
+        private const val GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT = 0x84FF
     }
 }

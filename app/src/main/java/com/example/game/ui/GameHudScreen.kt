@@ -4,7 +4,6 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -47,7 +46,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.PointerId
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -79,15 +80,35 @@ fun GameHudScreen(
     onOpenOverlay: (ActiveOverlay) -> Unit
 ) {
     Box(modifier = Modifier.fillMaxSize()) {
-        // Right-half drag zone for smooth touch camera look (leaves left side for joystick)
+        // Right-side multi-touch camera look zone using dedicated PointerId (never steals joystick/fire touches)
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .pointerInput(Unit) {
-                    detectDragGestures { change, dragAmount ->
-                        if (change.position.x > size.width * 0.28f) {
-                            change.consume()
-                            sim.applyCameraDrag(dragAmount.x, dragAmount.y)
+                    awaitPointerEventScope {
+                        var lookPointerId: PointerId? = null
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            if (lookPointerId == null) {
+                                val start = event.changes.firstOrNull {
+                                    it.pressed && !it.previousPressed && !it.isConsumed && it.position.x > size.width * 0.30f
+                                }
+                                if (start != null) {
+                                    lookPointerId = start.id
+                                    start.consume()
+                                }
+                            } else {
+                                val tracked = event.changes.firstOrNull { it.id == lookPointerId }
+                                if (tracked == null || !tracked.pressed) {
+                                    lookPointerId = null
+                                } else {
+                                    val delta = tracked.positionChange()
+                                    if (delta != Offset.Zero) {
+                                        tracked.consume()
+                                        sim.applyCameraDrag(delta.x, delta.y)
+                                    }
+                                }
+                            }
                         }
                     }
                 }
