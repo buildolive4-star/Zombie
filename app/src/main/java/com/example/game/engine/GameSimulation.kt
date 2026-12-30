@@ -25,6 +25,42 @@ import kotlin.math.sin
 import kotlin.math.sqrt
 import kotlin.random.Random
 
+object ZombieAnimClips {
+    // Idle (loop)
+    const val IDLE_BREATHING = "Idle_Breathing"
+    const val IDLE_LOOK_AROUND = "Idle_LookAround"
+    const val IDLE_TWITCH = "Idle_Twitch"
+    // Movement (loop)
+    const val WALK_SHAMBLE = "Walk_Shamble"
+    const val WALK_LIMP = "Walk_Limp"
+    const val RUN_FRENZY = "Run_Frenzy"
+    const val CRAWL = "Crawl"
+    // Attack (one-shot)
+    const val ATTACK_CLAW_RIGHT = "Attack_Claw_Right"
+    const val ATTACK_CLAW_LEFT = "Attack_Claw_Left"
+    const val ATTACK_LUNGE_GRAB = "Attack_Lunge_Grab"
+    const val ATTACK_BITE = "Attack_Bite"
+    const val ATTACK_LEAP = "Attack_Leap"
+    // Reaction
+    const val SCREAM_ROAR = "Scream_Roar"       // one-shot
+    const val HIT_FRONT = "Hit_Front"           // one-shot
+    const val HIT_BACK = "Hit_Back"             // one-shot
+    const val STUNNED = "Stunned"               // loop
+    // Death & Spawn (one-shot)
+    const val DEATH_BACKWARD = "Death_Backward"
+    const val DEATH_FORWARD = "Death_Forward"
+    const val GET_UP = "Get_Up"
+    const val SPAWN_RISE = "Spawn_Rise"
+
+    val allNames: List<String> = listOf(
+        IDLE_BREATHING, IDLE_LOOK_AROUND, IDLE_TWITCH,
+        WALK_SHAMBLE, WALK_LIMP, RUN_FRENZY, CRAWL,
+        ATTACK_CLAW_RIGHT, ATTACK_CLAW_LEFT, ATTACK_LUNGE_GRAB, ATTACK_BITE, ATTACK_LEAP,
+        SCREAM_ROAR, HIT_FRONT, HIT_BACK, STUNNED,
+        DEATH_BACKWARD, DEATH_FORWARD, GET_UP, SPAWN_RISE
+    )
+}
+
 class ZombieEntity(
     val id: Int,
     val type: ZombieType,
@@ -44,8 +80,69 @@ class ZombieEntity(
     var aiTimer: Float = Random.nextFloat() * 0.25f,
     var knockVx: Float = 0f,
     var knockVz: Float = 0f,
-    var deathTimer: Float = 0f
-)
+    var deathTimer: Float = 0f,
+    // Full 20-clip skeletal animation state with smooth cross-fade blending
+    var animClip: String = ZombieAnimClips.IDLE_BREATHING,
+    var animTime: Float = Random.nextFloat() * 2.0f,
+    var animLoop: Boolean = true,
+    var prevAnimClip: String? = null,
+    var prevAnimTime: Float = 0f,
+    var prevAnimLoop: Boolean = true,
+    var blendAlpha: Float = 1f,
+    var actionLockTimer: Float = 0f,
+    var stunTimer: Float = 0f,
+    var idleVariant: Int = id % 3,
+    var walkVariant: Int = id % 2,
+    var attackToggle: Boolean = false,
+    var hasRoaredOnAlert: Boolean = false,
+    var hasUsedGetUp: Boolean = false
+) {
+    fun playAnim(clip: String, loop: Boolean, lockSec: Float = 0f, forceRestart: Boolean = false) {
+        if (!forceRestart && animClip == clip && animLoop == loop) return
+        prevAnimClip = animClip
+        prevAnimTime = animTime
+        prevAnimLoop = animLoop
+        animClip = clip
+        animTime = 0f
+        animLoop = loop
+        blendAlpha = 0f
+        if (lockSec > 0f) actionLockTimer = lockSec
+    }
+
+    fun chooseIdleClip(): String = when {
+        type == ZombieType.CRAWLER -> ZombieAnimClips.CRAWL
+        type == ZombieType.RUNNER || type == ZombieType.MUTANT || type == ZombieType.EXPLOSIVE -> ZombieAnimClips.IDLE_TWITCH
+        type == ZombieType.SCREAMER -> ZombieAnimClips.IDLE_LOOK_AROUND
+        idleVariant == 1 -> ZombieAnimClips.IDLE_LOOK_AROUND
+        idleVariant == 2 -> ZombieAnimClips.IDLE_TWITCH
+        else -> ZombieAnimClips.IDLE_BREATHING
+    }
+
+    fun chooseMoveClip(isChasingHard: Boolean): String = when {
+        type == ZombieType.CRAWLER -> ZombieAnimClips.CRAWL
+        type == ZombieType.RUNNER || type == ZombieType.MUTANT -> ZombieAnimClips.RUN_FRENZY
+        hp < maxHp * 0.55f -> ZombieAnimClips.WALK_LIMP
+        isChasingHard && type == ZombieType.EXPLOSIVE -> ZombieAnimClips.RUN_FRENZY
+        walkVariant == 1 && type == ZombieType.WALKER -> ZombieAnimClips.WALK_LIMP
+        else -> ZombieAnimClips.WALK_SHAMBLE
+    }
+
+    fun chooseAttackClip(): Pair<String, Float> {
+        attackToggle = !attackToggle
+        return when (type) {
+            ZombieType.CRAWLER -> ZombieAnimClips.ATTACK_BITE to 1.5f
+            ZombieType.RUNNER, ZombieType.MUTANT -> {
+                if (attackToggle) ZombieAnimClips.ATTACK_LEAP to 1.35f else ZombieAnimClips.ATTACK_CLAW_RIGHT to 0.95f
+            }
+            ZombieType.TANK, ZombieType.ARMORED, ZombieType.BOSS -> {
+                if (attackToggle) ZombieAnimClips.ATTACK_LUNGE_GRAB to 1.25f else ZombieAnimClips.ATTACK_CLAW_LEFT to 0.95f
+            }
+            else -> {
+                if (attackToggle) ZombieAnimClips.ATTACK_CLAW_RIGHT to 0.95f else ZombieAnimClips.ATTACK_CLAW_LEFT to 0.95f
+            }
+        }
+    }
+}
 
 class VehicleEntity(
     val id: Int,
@@ -333,18 +430,30 @@ class GameSimulation(
     )
 
     private fun populateInitialZombies() {
-        // Near Hospital courtyard (action within seconds!)
+        // Near Hospital courtyard (immediate visual variety showcasing different animations!)
         val courtyard = listOf(
-            -8f to -8f to ZombieType.WALKER,
-            6f to -10f to ZombieType.WALKER,
-            14f to -2f to ZombieType.RUNNER,
-            -16f to -12f to ZombieType.WALKER,
-            4f to -18f to ZombieType.WALKER,
-            -2f to -28f to ZombieType.CRAWLER,
-            24f to -14f to ZombieType.EXPLOSIVE
+            Triple(-8f, -8f, ZombieType.WALKER),
+            Triple(6f, -10f, ZombieType.WALKER),
+            Triple(14f, -2f, ZombieType.RUNNER),
+            Triple(-16f, -12f, ZombieType.SCREAMER),
+            Triple(4f, -18f, ZombieType.WALKER),
+            Triple(-2f, -28f, ZombieType.CRAWLER),
+            Triple(24f, -14f, ZombieType.EXPLOSIVE),
+            Triple(-10f, -24f, ZombieType.ARMORED)
         )
-        courtyard.forEach { (pos, type) ->
-            zombies.add(ZombieEntity(nextEntityId++, type, pos.first, pos.second, Random.nextFloat() * 6.28f))
+        courtyard.forEachIndexed { idx, (zx, zz, type) ->
+            val z = ZombieEntity(nextEntityId++, type, zx, zz, Random.nextFloat() * 6.28f)
+            when (idx) {
+                0 -> z.playAnim(ZombieAnimClips.IDLE_BREATHING, true)
+                1 -> z.playAnim(ZombieAnimClips.IDLE_LOOK_AROUND, true)
+                2 -> z.playAnim(ZombieAnimClips.IDLE_TWITCH, true)
+                3 -> z.playAnim(ZombieAnimClips.IDLE_LOOK_AROUND, true)
+                4 -> { z.walkVariant = 1; z.playAnim(ZombieAnimClips.WALK_LIMP, true) }
+                5 -> z.playAnim(ZombieAnimClips.CRAWL, true)
+                6 -> z.playAnim(ZombieAnimClips.SPAWN_RISE, false, lockSec = 2.6f, forceRestart = true)
+                else -> z.playAnim(ZombieAnimClips.IDLE_BREATHING, true)
+            }
+            zombies.add(z)
         }
         // Populate all other regions richly
         for (r in WorldRegions.regions) {
@@ -367,7 +476,9 @@ class GameSimulation(
                     "lab" -> listOf(ZombieType.MUTANT, ZombieType.ARMORED, ZombieType.SCREAMER, ZombieType.TANK).random()
                     else -> listOf(ZombieType.WALKER, ZombieType.RUNNER, ZombieType.CRAWLER).random()
                 }
-                zombies.add(ZombieEntity(nextEntityId++, zType, zx, zz, Random.nextFloat() * 6.28f))
+                val ze = ZombieEntity(nextEntityId++, zType, zx, zz, Random.nextFloat() * 6.28f)
+                ze.playAnim(ze.chooseIdleClip(), true)
+                zombies.add(ze)
             }
         }
     }
@@ -393,14 +504,19 @@ class GameSimulation(
                 roll < 0.94f -> ZombieType.ARMORED
                 else -> ZombieType.TANK
             }
-            zombies.add(ZombieEntity(nextEntityId++, t, sx, sz, 0f, alertTimer = 25f, targetX = originX, targetZ = originZ))
+            val hz = ZombieEntity(nextEntityId++, t, sx, sz, 0f, alertTimer = 25f, targetX = originX, targetZ = originZ)
+            hz.playAnim(ZombieAnimClips.SPAWN_RISE, false, lockSec = 2.8f, forceRestart = true)
+            zombies.add(hz)
         }
     }
 
     private fun spawnBoss() {
         if (zombies.any { it.alive && it.type.isBoss }) return
         val bx = -16f; val bz = -224f
-        zombies.add(ZombieEntity(nextEntityId++, ZombieType.BOSS, bx, bz, 0f, alertTimer = 999f, targetX = playerX, targetZ = playerZ))
+        val boss = ZombieEntity(nextEntityId++, ZombieType.BOSS, bx, bz, 0f, alertTimer = 999f, targetX = playerX, targetZ = playerZ)
+        boss.hasRoaredOnAlert = true
+        boss.playAnim(ZombieAnimClips.SCREAM_ROAR, loop = false, lockSec = 2.1f, forceRestart = true)
+        zombies.add(boss)
         soundEngine.playZombieScream()
         showBanner("APEX BOSS: PATIENT ZERO", 4.5f)
     }
@@ -971,7 +1087,7 @@ class GameSimulation(
             if (d <= spec.range + z.type.scale * 0.5f) {
                 val dot = (tx * fx + tz * fz) / d.coerceAtLeast(0.01f)
                 if (dot > 0.25f || d < 1.6f) {
-                    damageZombie(z, dmg, dot > 0.7f)
+                    damageZombie(z, dmg, dot > 0.7f, heavyStun = spec.damage >= 55f)
                     z.knockVx += (tx / d.coerceAtLeast(0.01f)) * 7f
                     z.knockVz += (tz / d.coerceAtLeast(0.01f)) * 7f
                     spawnBloodBurst(z.x, 1.2f, z.z, 8)
@@ -1035,7 +1151,7 @@ class GameSimulation(
             val d = hypot(z.x - cx, z.z - cz)
             if (d < radius) {
                 val factor = (1f - d / radius).coerceIn(0.25f, 1f)
-                damageZombie(z, maxDmg * factor, false)
+                damageZombie(z, maxDmg * factor, isHeadshot = false, heavyStun = factor > 0.4f)
                 val nx = (z.x - cx) / d.coerceAtLeast(0.1f)
                 val nz = (z.z - cz) / d.coerceAtLeast(0.1f)
                 z.knockVx += nx * 12f * factor
@@ -1055,7 +1171,12 @@ class GameSimulation(
         }
     }
 
-    private fun damageZombie(z: ZombieEntity, amount: Float, isHeadshot: Boolean) {
+    private fun damageZombie(
+        z: ZombieEntity,
+        amount: Float,
+        isHeadshot: Boolean,
+        heavyStun: Boolean = false
+    ) {
         if (!z.alive) return
         z.hp -= amount
         z.hitFlash = 0.16f
@@ -1066,8 +1187,23 @@ class GameSimulation(
         hitMarkerCrit = isHeadshot
         if (isHeadshot) soundEngine.playHeadshot()
 
+        // Determine if player hit came from the zombie's front or back for directional Hit/Death clips
+        val toPlayerX = playerX - z.x
+        val toPlayerZ = playerZ - z.z
+        val pLen = hypot(toPlayerX, toPlayerZ).coerceAtLeast(0.001f)
+        val facingX = -sin(z.yaw)
+        val facingZ = -cos(z.yaw)
+        val hitFromFront = (facingX * (toPlayerX / pLen) + facingZ * (toPlayerZ / pLen)) >= -0.1f
+
         if (z.hp <= 0f) {
             z.alive = false
+            z.deathTimer = 0f
+            val deathClip = when {
+                heavyStun || !hitFromFront -> ZombieAnimClips.DEATH_FORWARD
+                isHeadshot -> ZombieAnimClips.DEATH_BACKWARD
+                else -> if (hitFromFront) ZombieAnimClips.DEATH_BACKWARD else ZombieAnimClips.DEATH_FORWARD
+            }
+            z.playAnim(deathClip, loop = false, lockSec = 3.0f, forceRestart = true)
             kills++
             if (isHeadshot) headshots++
             score += z.type.xpValue + if (isHeadshot) 25 else 0
@@ -1098,6 +1234,16 @@ class GameSimulation(
                     else -> {}
                 }
             }
+        } else if (heavyStun && z.stunTimer <= 0f) {
+            z.stunTimer = 2.0f
+            z.playAnim(ZombieAnimClips.STUNNED, loop = true, lockSec = 0f, forceRestart = true)
+        } else if (z.stunTimer <= 0f && z.actionLockTimer < 0.35f) {
+            z.playAnim(
+                if (hitFromFront) ZombieAnimClips.HIT_FRONT else ZombieAnimClips.HIT_BACK,
+                loop = false,
+                lockSec = 0.55f,
+                forceRestart = true
+            )
         }
     }
 
@@ -1138,6 +1284,14 @@ class GameSimulation(
 
         for (i in zombies.indices) {
             val z = zombies[i]
+            // Always advance skeletal animation clock & cross-fade blend smoothly (even for dying/idle zombies)
+            z.animTime += dt
+            z.prevAnimTime += dt
+            z.blendAlpha = (z.blendAlpha + dt * 5.5f).coerceAtMost(1f)
+            if (z.actionLockTimer > 0f) {
+                z.actionLockTimer = (z.actionLockTimer - dt).coerceAtLeast(0f)
+            }
+
             if (!z.alive) {
                 z.deathTimer = (z.deathTimer + dt).coerceAtMost(4.5f)
                 continue
@@ -1152,6 +1306,20 @@ class GameSimulation(
                 if (!collidesWorld(kx, kz, 0.45f * z.type.scale)) { z.x = kx; z.z = kz }
                 z.knockVx *= (1f - dt * 8f).coerceAtLeast(0f)
                 z.knockVz *= (1f - dt * 8f).coerceAtLeast(0f)
+            }
+
+            // Heavy stun loop -> recover via Get_Up one-shot animation
+            if (z.stunTimer > 0f) {
+                z.stunTimer = (z.stunTimer - dt).coerceAtLeast(0f)
+                z.playAnim(ZombieAnimClips.STUNNED, loop = true)
+                if (z.stunTimer <= 0f && !z.hasUsedGetUp &&
+                    (z.type == ZombieType.WALKER || z.type == ZombieType.CRAWLER ||
+                        z.type == ZombieType.MUTANT || z.type == ZombieType.ARMORED)
+                ) {
+                    z.hasUsedGetUp = true
+                    z.playAnim(ZombieAnimClips.GET_UP, loop = false, lockSec = 2.6f, forceRestart = true)
+                }
+                continue
             }
 
             val dx = playerX - z.x
@@ -1175,23 +1343,49 @@ class GameSimulation(
                 }
             }
 
+            val isStationaryLocked = z.actionLockTimer > 0f && (
+                z.animClip == ZombieAnimClips.SPAWN_RISE ||
+                    z.animClip == ZombieAnimClips.GET_UP ||
+                    z.animClip == ZombieAnimClips.SCREAM_ROAR ||
+                    z.animClip == ZombieAnimClips.HIT_FRONT ||
+                    z.animClip == ZombieAnimClips.HIT_BACK
+                )
+
             if (z.alertTimer > 0f) {
                 z.alertTimer -= dt
+
+                // First-time alert roar for Screamer, Tank, Boss, and 1-in-4 Walkers/Runners
+                if (!z.hasRoaredOnAlert && z.actionLockTimer <= 0f && dist < 38f &&
+                    (z.type == ZombieType.SCREAMER || z.type == ZombieType.TANK ||
+                        z.type.isBoss || (z.id % 4 == 0 && (z.type == ZombieType.WALKER || z.type == ZombieType.RUNNER)))
+                ) {
+                    z.hasRoaredOnAlert = true
+                    z.playAnim(ZombieAnimClips.SCREAM_ROAR, loop = false, lockSec = 2.1f, forceRestart = true)
+                    soundEngine.playZombieScream()
+                    continue
+                }
+
                 if (z.type == ZombieType.SCREAMER && dist < 34f) {
                     z.screamCooldown -= dt
                     if (z.screamCooldown <= 0f) {
                         z.screamCooldown = 14f
+                        z.playAnim(ZombieAnimClips.SCREAM_ROAR, loop = false, lockSec = 2.1f, forceRestart = true)
                         soundEngine.playZombieScream()
                         alertZombiesBySound(z.x, z.z, 75f)
                         showRadio("ALERT", "Screamer alerted nearby infected!", urgent = true, duration = 2.8f)
+                        continue
                     }
                 }
+
+                if (isStationaryLocked) continue
 
                 // Move toward target with gentle separation so hordes surround naturally
                 val tx = z.targetX - z.x
                 val tz = z.targetZ - z.z
                 val td = hypot(tx, tz)
+                var moving = false
                 if (td > 1.2f * z.type.scale) {
+                    moving = true
                     var mx = tx / td
                     var mz = tz / td
                     // Flanking separation from close neighbors
@@ -1212,7 +1406,8 @@ class GameSimulation(
                         val ml = hypot(mx, mz).coerceAtLeast(0.01f)
                         mx /= ml; mz /= ml
                     }
-                    val sp = z.type.speed * nightAggroMult
+                    val moveScale = if (z.actionLockTimer > 0f) 0.25f else 1.0f
+                    val sp = z.type.speed * nightAggroMult * moveScale
                     val (zx, zz) = resolveCirclePosition(z.x + mx * sp * dt, z.z + mz * sp * dt, 0.45f * z.type.scale)
                     val zDisp = hypot(zx - z.x, zz - z.z)
                     z.x = zx; z.z = zz
@@ -1223,21 +1418,33 @@ class GameSimulation(
 
                 // Attack!
                 val reach = 1.65f * z.type.scale
-                if (dist <= reach && z.attackCooldown <= 0f) {
+                if (dist <= reach && z.attackCooldown <= 0f && z.actionLockTimer <= 0f) {
                     z.attackCooldown = if (z.type == ZombieType.RUNNER) 0.85f else 1.25f
                     if (z.type == ZombieType.EXPLOSIVE) {
                         z.alive = false
+                        z.deathTimer = 0f
+                        z.playAnim(ZombieAnimClips.DEATH_FORWARD, loop = false, lockSec = 2.6f, forceRestart = true)
                         triggerExplosion(z.x, z.z, 7.5f, 120f)
                     } else {
+                        val (atkClip, atkLock) = z.chooseAttackClip()
+                        z.playAnim(atkClip, loop = false, lockSec = atkLock, forceRestart = true)
                         damagePlayer(z.type.damage * (if (isNight) 1.15f else 1f))
                     }
+                } else if (z.actionLockTimer <= 0f) {
+                    if (moving) {
+                        z.playAnim(z.chooseMoveClip(dist < 18f), loop = true)
+                    } else {
+                        z.playAnim(z.chooseIdleClip(), loop = true)
+                    }
                 }
+            } else if (z.actionLockTimer <= 0f) {
+                z.playAnim(z.chooseIdleClip(), loop = true)
             }
         }
 
-        // Remove long-fallen corpses if pool grows large
+        // Remove long-fallen corpses if pool grows large (let Death_Backward/Forward play completely)
         if (zombies.size > 110) {
-            zombies.removeAll { !it.alive && it.deathTimer > 3.5f }
+            zombies.removeAll { !it.alive && it.deathTimer > 4.2f }
         }
     }
 
@@ -1332,7 +1539,9 @@ class GameSimulation(
                 } else {
                     listOf(ZombieType.WALKER, ZombieType.WALKER, ZombieType.RUNNER, ZombieType.CRAWLER).random()
                 }
-                zombies.add(ZombieEntity(nextEntityId++, t, sx, sz, Random.nextFloat() * 6.28f))
+                val spawned = ZombieEntity(nextEntityId++, t, sx, sz, Random.nextFloat() * 6.28f)
+                spawned.playAnim(ZombieAnimClips.SPAWN_RISE, loop = false, lockSec = 2.8f, forceRestart = true)
+                zombies.add(spawned)
             }
         }
 

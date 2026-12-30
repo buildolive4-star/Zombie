@@ -257,6 +257,119 @@ void main() {
 }
 """
 
+    // GPU Skeletal Skinning shader for zombie_girl.glb (65 joints × 3 affine rows = 195 vec4 < ES 3.0 256 min)
+    const val SKINNED_VERT = """#version 300 es
+precision highp float;
+layout(location = 0) in vec3 aPos;
+layout(location = 1) in vec3 aNormal;
+layout(location = 2) in vec2 aUv;
+layout(location = 3) in uvec4 aJoints;
+layout(location = 4) in vec4 aWeights;
+
+uniform mat4 uMVP;
+uniform mat4 uModel;
+uniform vec4 uJointRows[195];
+
+out vec3 vWorldPos;
+out vec3 vNormal;
+out vec2 vUv;
+
+void main() {
+    float wSum = aWeights.x + aWeights.y + aWeights.z + aWeights.w;
+    vec4 w = (wSum > 0.0001) ? (aWeights / wSum) : vec4(1.0, 0.0, 0.0, 0.0);
+
+    vec4 r0 = uJointRows[int(aJoints.x) * 3 + 0] * w.x
+            + uJointRows[int(aJoints.y) * 3 + 0] * w.y
+            + uJointRows[int(aJoints.z) * 3 + 0] * w.z
+            + uJointRows[int(aJoints.w) * 3 + 0] * w.w;
+    vec4 r1 = uJointRows[int(aJoints.x) * 3 + 1] * w.x
+            + uJointRows[int(aJoints.y) * 3 + 1] * w.y
+            + uJointRows[int(aJoints.z) * 3 + 1] * w.z
+            + uJointRows[int(aJoints.w) * 3 + 1] * w.w;
+    vec4 r2 = uJointRows[int(aJoints.x) * 3 + 2] * w.x
+            + uJointRows[int(aJoints.y) * 3 + 2] * w.y
+            + uJointRows[int(aJoints.z) * 3 + 2] * w.z
+            + uJointRows[int(aJoints.w) * 3 + 2] * w.w;
+
+    vec4 p = vec4(aPos, 1.0);
+    vec3 skinnedPos = vec3(dot(r0, p), dot(r1, p), dot(r2, p));
+    vec3 skinnedNorm = vec3(dot(r0.xyz, aNormal), dot(r1.xyz, aNormal), dot(r2.xyz, aNormal));
+
+    vec4 wp = uModel * vec4(skinnedPos, 1.0);
+    vWorldPos = wp.xyz;
+    vec3 wn = mat3(uModel) * skinnedNorm;
+    float nl = length(wn);
+    vNormal = (nl > 0.0001) ? (wn / nl) : vec3(0.0, 1.0, 0.0);
+    vUv = aUv;
+    gl_Position = uMVP * vec4(skinnedPos, 1.0);
+}
+"""
+
+    const val SKINNED_FRAG = """#version 300 es
+precision highp float;
+in vec3 vWorldPos;
+in vec3 vNormal;
+in vec2 vUv;
+
+uniform sampler2D uTex;
+uniform vec3 uCamPos;
+uniform vec3 uSunDir;
+uniform vec3 uSunColor;
+uniform vec3 uSkyColor;
+uniform vec3 uGroundColor;
+uniform vec3 uFogColor;
+uniform float uFogDensity;
+uniform float uAmbientBoost;
+uniform vec3 uZombieTint;
+uniform float uHitFlash;
+uniform vec3 uFlashPos;
+uniform vec3 uFlashColor;
+uniform float uFlashStrength;
+
+out vec4 fragColor;
+
+void main() {
+    vec3 texSample = texture(uTex, vUv).rgb;
+    vec3 albedo = texSample * uZombieTint;
+
+    float nLen = length(vNormal);
+    vec3 N = (nLen > 0.0001) ? (vNormal / nLen) : vec3(0.0, 1.0, 0.0);
+    vec3 toCam = uCamPos - vWorldPos;
+    float viewDist = max(length(toCam), 0.001);
+    vec3 V = toCam / viewDist;
+    vec3 L = normalize(uSunDir);
+
+    float hemi = N.y * 0.5 + 0.5;
+    vec3 ambient = mix(uGroundColor, uSkyColor, hemi) * (0.86 + uAmbientBoost);
+    float ndl = max(dot(N, L), 0.0);
+    float wrapDiff = max(dot(N, L) * 0.6 + 0.4, 0.0);
+    vec3 lit = albedo * (ambient + uSunColor * (ndl * 0.85 + wrapDiff * 0.25));
+
+    // Rim highlight keeps dark silhouettes crisp against wet city streets
+    float ndv = max(dot(N, V), 0.001);
+    lit += uSkyColor * albedo * pow(1.0 - ndv, 2.8) * 0.42;
+
+    if (uFlashStrength > 0.02) {
+        vec3 toLight = uFlashPos - vWorldPos;
+        float distSq = dot(toLight, toLight);
+        if (distSq < 950.0) {
+            float dist = sqrt(max(distSq, 0.01));
+            float atten = uFlashStrength / (1.0 + 0.14 * dist + 0.035 * distSq);
+            lit += albedo * uFlashColor * atten * max(dot(N, toLight / dist), 0.25);
+        }
+    }
+
+    // Crisp crimson hit flash on bullet/melee impact
+    lit = mix(lit, vec3(1.15, 0.28, 0.20), clamp(uHitFlash * 3.5, 0.0, 0.68));
+
+    float fogDist = max(viewDist - 24.0, 0.0);
+    float fogT = clamp(1.0 - exp(-(fogDist * uFogDensity) * (fogDist * uFogDensity) * 1.2), 0.0, 0.88);
+    vec3 finalColor = mix(lit, uFogColor, fogT);
+    finalColor = (finalColor * (2.51 * finalColor + 0.03)) / (finalColor * (2.43 * finalColor + 0.59) + 0.14);
+    fragColor = vec4(clamp(finalColor, 0.0, 1.0), 1.0);
+}
+"""
+
     fun compileProgram(vertSrc: String, fragSrc: String): Int {
         val vs = compileShader(GLES30.GL_VERTEX_SHADER, vertSrc)
         val fs = compileShader(GLES30.GL_FRAGMENT_SHADER, fragSrc)

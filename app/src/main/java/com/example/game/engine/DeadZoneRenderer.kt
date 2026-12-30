@@ -27,15 +27,19 @@ class DeadZoneRenderer(
     private var worldProgram = 0
     private var skyProgram = 0
     private var particleProgram = 0
+    private var skinnedProgram = 0
 
     private lateinit var textures: TextureManager
     private lateinit var worldData: GeneratedWorldData
     private lateinit var survivorRig: ArticulatedRig
     private lateinit var zombieNormalRig: ArticulatedRig
     private lateinit var zombieArmoredRig: ArticulatedRig
+    private var zombieGlb: GlbSkeletalModel? = null
     private lateinit var vehicleMeshes: Map<VehicleType, GpuMesh>
     private lateinit var unitBox: GpuMesh
     private lateinit var skyDome: GpuMesh
+    private val jointRowsBuf = FloatArray(GlbSkeletalModel.MAX_JOINTS * 12)
+    private val visibleZombieCandidates = ArrayList<Pair<ZombieEntity, Float>>(64)
 
     private val projMatrix = FloatArray(16)
     private val viewMatrix = FloatArray(16)
@@ -55,6 +59,13 @@ class DeadZoneRenderer(
     private var uSkyMvp = 0; private var uSkyZenith = 0; private var uSkyHorizon = 0
     private var uSkySunDir = 0; private var uSkySunGlow = 0; private var uSkyLightning = 0
     private var uParticleMvp = 0
+    // Cached skeletal zombie shader uniforms
+    private var uSkMvp = 0; private var uSkModel = 0; private var uSkJointRows = 0
+    private var uSkTex = 0; private var uSkCamPos = 0; private var uSkSunDir = 0
+    private var uSkSunColor = 0; private var uSkSkyColor = 0; private var uSkGroundColor = 0
+    private var uSkFogColor = 0; private var uSkFogDensity = 0; private var uSkAmbientBoost = 0
+    private var uSkZombieTint = 0; private var uSkHitFlash = 0
+    private var uSkFlashPos = 0; private var uSkFlashColor = 0; private var uSkFlashStrength = 0
 
     // Dynamic line/particle buffer
     private val maxDynVerts = 2800
@@ -90,6 +101,7 @@ class DeadZoneRenderer(
         worldProgram = GlShaders.compileProgram(GlShaders.WORLD_VERT, GlShaders.WORLD_FRAG)
         skyProgram = GlShaders.compileProgram(GlShaders.SKY_VERT, GlShaders.SKY_FRAG)
         particleProgram = GlShaders.compileProgram(GlShaders.PARTICLE_VERT, GlShaders.PARTICLE_FRAG)
+        skinnedProgram = GlShaders.compileProgram(GlShaders.SKINNED_VERT, GlShaders.SKINNED_FRAG)
 
         uMVP = GLES30.glGetUniformLocation(worldProgram, "uMVP")
         uModel = GLES30.glGetUniformLocation(worldProgram, "uModel")
@@ -124,6 +136,24 @@ class DeadZoneRenderer(
         uSkyLightning = GLES30.glGetUniformLocation(skyProgram, "uLightning")
         uParticleMvp = GLES30.glGetUniformLocation(particleProgram, "uMVP")
 
+        uSkMvp = GLES30.glGetUniformLocation(skinnedProgram, "uMVP")
+        uSkModel = GLES30.glGetUniformLocation(skinnedProgram, "uModel")
+        uSkJointRows = GLES30.glGetUniformLocation(skinnedProgram, "uJointRows")
+        uSkTex = GLES30.glGetUniformLocation(skinnedProgram, "uTex")
+        uSkCamPos = GLES30.glGetUniformLocation(skinnedProgram, "uCamPos")
+        uSkSunDir = GLES30.glGetUniformLocation(skinnedProgram, "uSunDir")
+        uSkSunColor = GLES30.glGetUniformLocation(skinnedProgram, "uSunColor")
+        uSkSkyColor = GLES30.glGetUniformLocation(skinnedProgram, "uSkyColor")
+        uSkGroundColor = GLES30.glGetUniformLocation(skinnedProgram, "uGroundColor")
+        uSkFogColor = GLES30.glGetUniformLocation(skinnedProgram, "uFogColor")
+        uSkFogDensity = GLES30.glGetUniformLocation(skinnedProgram, "uFogDensity")
+        uSkAmbientBoost = GLES30.glGetUniformLocation(skinnedProgram, "uAmbientBoost")
+        uSkZombieTint = GLES30.glGetUniformLocation(skinnedProgram, "uZombieTint")
+        uSkHitFlash = GLES30.glGetUniformLocation(skinnedProgram, "uHitFlash")
+        uSkFlashPos = GLES30.glGetUniformLocation(skinnedProgram, "uFlashPos")
+        uSkFlashColor = GLES30.glGetUniformLocation(skinnedProgram, "uFlashColor")
+        uSkFlashStrength = GLES30.glGetUniformLocation(skinnedProgram, "uFlashStrength")
+
         textures = TextureManager(context)
         textures.loadAll()
 
@@ -133,6 +163,7 @@ class DeadZoneRenderer(
         survivorRig = SculptedMeshes.buildSurvivorRig()
         zombieNormalRig = SculptedMeshes.buildZombieRig(armored = false)
         zombieArmoredRig = SculptedMeshes.buildZombieRig(armored = true)
+        zombieGlb = GlbSkeletalModel.loadFromAssets(context, "zombie_girl.glb")
         vehicleMeshes = VehicleType.entries.associateWith { SculptedMeshes.buildVehicleMesh(it) }
         unitBox = MeshBuilder.buildUnitBoxMesh()
         skyDome = MeshBuilder.buildSkyDomeMesh()
@@ -388,31 +419,131 @@ class DeadZoneRenderer(
             drawArticulatedRig(survivorRig, sim.playerX, sim.playerY + bobY, sim.playerZ, yawDeg, smoothTorsoPitch, strideDeg, 1f, crouchScaleY, 1f, 0f)
         }
 
-        for (z in sim.zombies) {
-            val dSq = distSq(z.x, z.z, camPos[0], camPos[2])
-            if (dSq > maxDistSq) continue
-            if (!z.alive && z.deathTimer > 3.2f) continue
-
-            val yawDeg = z.yaw * 180f / PI.toFloat()
-            val s = z.type.scale
-            val sy = if (z.type == ZombieType.CRAWLER) s * 0.48f else s
-            val rig = if (z.type == ZombieType.ARMORED || z.type.isBoss) zombieArmoredRig else zombieNormalRig
-
-            if (!z.alive) {
-                // Smooth fall-flat death animation onto the wet road!
-                val fallAngle = (z.deathTimer / 0.55f).coerceIn(0f, 1f) * 88f
-                drawEntityMesh(rig.lodFull, z.x, 0.08f, z.z, yawDeg, fallAngle, s, sy, s)
-                continue
-            }
-
-            if (dSq > 1444f) { // > 38m: single-mesh LOD for massive horde performance!
-                drawEntityMesh(rig.lodFull, z.x, 0f, z.z, yawDeg, if (z.type == ZombieType.RUNNER) 16f else 6f, s, sy, s)
+        val activeFlashStrength: Float
+        val activeFlashX: Float
+        val activeFlashY: Float
+        val activeFlashZ: Float
+        val activeFlashR: Float
+        val activeFlashG: Float
+        val activeFlashB: Float
+        if (sim.flashStrength > 0.05f) {
+            activeFlashX = sim.flashX; activeFlashY = sim.flashY; activeFlashZ = sim.flashZ
+            activeFlashR = sim.flashR; activeFlashG = sim.flashG; activeFlashB = sim.flashB
+            activeFlashStrength = sim.flashStrength
+        } else {
+            val fire = sim.campfires.firstOrNull { distSq(it.x, it.z, sim.playerX, sim.playerZ) < 780f }
+            if (fire != null && gfx.enableDynamicLights) {
+                activeFlashX = fire.x; activeFlashY = 1.4f; activeFlashZ = fire.z
+                activeFlashR = 1.0f; activeFlashG = 0.54f; activeFlashB = 0.16f
+                activeFlashStrength = 3.4f + sin(animTime * 11f) * 0.45f
             } else {
-                val strideDeg = sin(z.animPhase) * (if (z.type == ZombieType.RUNNER) 34f else 22f)
-                val hitTilt = if (z.hitFlash > 0f) -22f else 0f
-                val atkLunge = if (z.attackCooldown > 0.85f) 24f else 0f
-                val baseLean = if (z.type == ZombieType.RUNNER) 18f else if (z.type == ZombieType.CRAWLER) 54f else 7f
-                drawArticulatedRig(rig, z.x, 0f, z.z, yawDeg, baseLean + atkLunge + hitTilt, strideDeg, s, sy, s, hitTilt)
+                activeFlashX = 0f; activeFlashY = 0f; activeFlashZ = 0f
+                activeFlashR = 0f; activeFlashG = 0f; activeFlashB = 0f
+                activeFlashStrength = 0f
+            }
+        }
+
+        val glb = zombieGlb
+        if (glb != null && skinnedProgram != 0) {
+            visibleZombieCandidates.clear()
+            for (z in sim.zombies) {
+                val dSq = distSq(z.x, z.z, camPos[0], camPos[2])
+                if (dSq > maxDistSq) continue
+                if (!z.alive && z.deathTimer > 4.0f) continue
+                visibleZombieCandidates.add(z to dSq)
+            }
+            if (visibleZombieCandidates.size > 1) {
+                visibleZombieCandidates.sortBy { it.second }
+            }
+            val maxGlbZombies = gfx.maxActiveZombies.coerceAtMost(24)
+            val renderCount = visibleZombieCandidates.size.coerceAtMost(maxGlbZombies)
+
+            if (renderCount > 0) {
+                GLES30.glUseProgram(skinnedProgram)
+                GLES30.glDisable(GLES30.GL_CULL_FACE) // zombie_girl.glb material is doubleSided
+                glb.bindTexture()
+                GLES30.glUniform1i(uSkTex, 0)
+                GLES30.glUniform3f(uSkCamPos, camPos[0], camPos[1], camPos[2])
+                GLES30.glUniform3f(uSkSunDir, sunX, sunY, sunZ)
+                GLES30.glUniform3f(uSkSunColor, sunR, sunG, sunB.coerceAtLeast(0.32f))
+                GLES30.glUniform3f(uSkSkyColor, horizonR * 0.92f, horizonG * 0.95f, horizonB * 1.04f)
+                GLES30.glUniform3f(uSkGroundColor, 0.16f + dayFactor * 0.14f, 0.16f + dayFactor * 0.12f, 0.14f + dayFactor * 0.08f)
+                GLES30.glUniform3f(uSkFogColor, horizonR, horizonG, horizonB)
+                GLES30.glUniform1f(uSkFogDensity, gfx.fogDensity * fogMult)
+                GLES30.glUniform1f(uSkAmbientBoost, sim.lightningFlash * 0.9f)
+                GLES30.glUniform3f(uSkFlashPos, activeFlashX, activeFlashY, activeFlashZ)
+                GLES30.glUniform3f(uSkFlashColor, activeFlashR, activeFlashG, activeFlashB)
+                GLES30.glUniform1f(uSkFlashStrength, activeFlashStrength)
+
+                for (idx in 0 until renderCount) {
+                    val z = visibleZombieCandidates[idx].first
+                    // GLB toes point +Z; game yaw=0 faces -Z, so add +180 degrees
+                    val yawDeg = z.yaw * 180f / PI.toFloat() + 180f
+                    // Uniform 1.78m height scale — do NOT squash Crawler Y; the Crawl clip puts her flat on ground
+                    val baseScale = 1.78f * z.type.scale
+
+                    when (z.type) {
+                        ZombieType.WALKER -> GLES30.glUniform3f(uSkZombieTint, 1.00f, 1.00f, 1.00f)
+                        ZombieType.RUNNER -> GLES30.glUniform3f(uSkZombieTint, 1.18f, 0.72f, 0.68f)
+                        ZombieType.TANK -> GLES30.glUniform3f(uSkZombieTint, 0.76f, 0.90f, 0.72f)
+                        ZombieType.CRAWLER -> GLES30.glUniform3f(uSkZombieTint, 0.86f, 0.84f, 0.72f)
+                        ZombieType.SCREAMER -> GLES30.glUniform3f(uSkZombieTint, 1.12f, 0.96f, 0.62f)
+                        ZombieType.ARMORED -> GLES30.glUniform3f(uSkZombieTint, 0.72f, 0.86f, 1.06f)
+                        ZombieType.EXPLOSIVE -> GLES30.glUniform3f(uSkZombieTint, 1.22f, 0.74f, 0.48f)
+                        ZombieType.MUTANT -> GLES30.glUniform3f(uSkZombieTint, 0.96f, 0.68f, 1.15f)
+                        ZombieType.BOSS -> GLES30.glUniform3f(uSkZombieTint, 1.28f, 0.52f, 0.50f)
+                    }
+                    GLES30.glUniform1f(uSkHitFlash, z.hitFlash)
+
+                    glb.evaluatePose(
+                        z.animClip, z.animTime, z.animLoop,
+                        z.prevAnimClip, z.prevAnimTime, z.prevAnimLoop,
+                        z.blendAlpha, jointRowsBuf
+                    )
+                    GLES30.glUniform4fv(uSkJointRows, glb.jointCount * 3, jointRowsBuf, 0)
+
+                    Matrix.setIdentityM(modelMatrix, 0)
+                    Matrix.translateM(modelMatrix, 0, z.x, 0f, z.z)
+                    Matrix.rotateM(modelMatrix, 0, yawDeg, 0f, 1f, 0f)
+                    Matrix.scaleM(modelMatrix, 0, baseScale, baseScale, baseScale)
+                    Matrix.multiplyMM(mvpMatrix, 0, vpMatrix, 0, modelMatrix, 0)
+                    GLES30.glUniformMatrix4fv(uSkMvp, 1, false, mvpMatrix, 0)
+                    GLES30.glUniformMatrix4fv(uSkModel, 1, false, modelMatrix, 0)
+                    glb.draw(); drawCalls++
+                }
+
+                // Restore culling & worldProgram cleanly before vehicles/props
+                GLES30.glEnable(GLES30.GL_CULL_FACE)
+                GLES30.glUseProgram(worldProgram)
+                GLES30.glUniform1i(uTex, 0)
+            }
+        } else {
+            // Fallback procedural rig if GLB fails to load
+            for (z in sim.zombies) {
+                val dSq = distSq(z.x, z.z, camPos[0], camPos[2])
+                if (dSq > maxDistSq) continue
+                if (!z.alive && z.deathTimer > 3.2f) continue
+
+                val yawDeg = z.yaw * 180f / PI.toFloat()
+                val s = z.type.scale
+                val sy = if (z.type == ZombieType.CRAWLER) s * 0.48f else s
+                val rig = if (z.type == ZombieType.ARMORED || z.type.isBoss) zombieArmoredRig else zombieNormalRig
+
+                if (!z.alive) {
+                    val fallAngle = (z.deathTimer / 0.55f).coerceIn(0f, 1f) * 88f
+                    drawEntityMesh(rig.lodFull, z.x, 0.08f, z.z, yawDeg, fallAngle, s, sy, s)
+                    continue
+                }
+
+                if (dSq > 1444f) {
+                    drawEntityMesh(rig.lodFull, z.x, 0f, z.z, yawDeg, if (z.type == ZombieType.RUNNER) 16f else 6f, s, sy, s)
+                } else {
+                    val strideDeg = sin(z.animPhase) * (if (z.type == ZombieType.RUNNER) 34f else 22f)
+                    val hitTilt = if (z.hitFlash > 0f) -22f else 0f
+                    val atkLunge = if (z.attackCooldown > 0.85f) 24f else 0f
+                    val baseLean = if (z.type == ZombieType.RUNNER) 18f else if (z.type == ZombieType.CRAWLER) 54f else 7f
+                    drawArticulatedRig(rig, z.x, 0f, z.z, yawDeg, baseLean + atkLunge + hitTilt, strideDeg, s, sy, s, hitTilt)
+                }
             }
         }
 
