@@ -61,6 +61,30 @@ object ZombieAnimClips {
     )
 }
 
+object SurvivorAnimClips {
+    const val IDLE = "Idle"                 // loop (2.40s)
+    const val WALK = "Walk"                 // loop (1.10s)
+    const val WALK_BACK = "Walk_Back"       // loop (1.20s)
+    const val RUN = "Run"                   // loop (0.72s)
+    const val SPRINT = "Sprint"             // loop (0.56s)
+    const val STRAFE_LEFT = "Strafe_Left"   // loop (1.00s)
+    const val STRAFE_RIGHT = "Strafe_Right" // loop (1.00s)
+    const val CROUCH_IDLE = "Crouch_Idle"   // loop (2.40s)
+    const val CROUCH_WALK = "Crouch_Walk"   // loop (1.20s)
+    const val JUMP = "Jump"                 // one-shot (1.10s)
+    const val AIM = "Aim"                   // loop (2.00s)
+    const val SHOOT = "Shoot"               // one-shot / fire loop (0.60s)
+    const val RELOAD = "Reload"             // one-shot (2.20s)
+    const val HIT_REACT = "Hit_React"       // one-shot (0.70s)
+    const val DEATH = "Death"               // one-shot (2.00s)
+
+    val allNames: List<String> = listOf(
+        IDLE, WALK, WALK_BACK, RUN, SPRINT,
+        STRAFE_LEFT, STRAFE_RIGHT, CROUCH_IDLE, CROUCH_WALK,
+        JUMP, AIM, SHOOT, RELOAD, HIT_REACT, DEATH
+    )
+}
+
 class ZombieEntity(
     val id: Int,
     val type: ZombieType,
@@ -226,6 +250,16 @@ class GameSimulation(
     @Volatile var recoilKick = 0f
     @Volatile var screenShake = 0f
 
+    // Rigged Survivor skeletal animation state (all 15 clips + cross-fade blending)
+    @Volatile var playerAnimClip = SurvivorAnimClips.IDLE
+    @Volatile var playerAnimTime = 0f
+    @Volatile var playerAnimLoop = true
+    @Volatile var playerPrevAnimClip: String? = null
+    @Volatile var playerPrevAnimTime = 0f
+    @Volatile var playerPrevAnimLoop = true
+    @Volatile var playerAnimBlendAlpha = 1f
+    private var playerActionLockTimer = 0f
+
     // Player stats
     @Volatile var health = 100f
     val maxHealth = 100f
@@ -301,7 +335,7 @@ class GameSimulation(
     private var supplyDropTimer = 75f
     private var hitMarkerAlpha = 0f
     private var hitMarkerCrit = false
-    private var damageFlashAlpha = 0f
+    @Volatile var damageFlashAlpha = 0f
     private var activeBanner: String? = null
     private var bannerTimer = 0f
     private var radioMessage: RadioMessage? = null
@@ -352,6 +386,8 @@ class GameSimulation(
         health = 100f; stamina = 100f; hunger = 100f; thirst = 100f
         flashlightOn = false; flashlightBattery = 100f
         isCrouching = false; isSprinting = false; isSliding = false; isAiming = false; isReloading = false
+        playerAnimClip = SurvivorAnimClips.IDLE; playerAnimTime = 0f; playerAnimLoop = true
+        playerPrevAnimClip = null; playerAnimBlendAlpha = 1f; playerActionLockTimer = 0f
         playerDead = false; chapterCompletedEvent = false; gameVictoryEvent = false
         chapterIndex = 0; objectiveProgress = 0
         kills = 0; headshots = 0; score = 0
@@ -522,8 +558,14 @@ class GameSimulation(
     }
 
     fun stepFixed(rawDt: Float) {
-        if (inputPaused || playerDead) return
+        if (inputPaused) return
         val clampedDt = rawDt.coerceIn(0.001f, 0.05f)
+        if (playerDead) {
+            playerAnimTime += clampedDt
+            playerPrevAnimTime += clampedDt
+            playerAnimBlendAlpha = (playerAnimBlendAlpha + clampedDt * 8f).coerceAtMost(1f)
+            return
+        }
         lastFrameTimeMs = lastFrameTimeMs * 0.88f + (rawDt * 1000f).coerceIn(1f, 200f) * 0.12f
         footFpsSmoothed = footFpsSmoothed * 0.9f + (1f / clampedDt).coerceAtMost(120f) * 0.1f
 
@@ -546,8 +588,14 @@ class GameSimulation(
     }
 
     fun step(rawDt: Float, updateMetrics: Boolean = true) {
-        if (inputPaused || playerDead) return
+        if (inputPaused) return
         val dt = rawDt.coerceIn(0.001f, 0.05f)
+        if (playerDead) {
+            playerAnimTime += dt
+            playerPrevAnimTime += dt
+            playerAnimBlendAlpha = (playerAnimBlendAlpha + dt * 8f).coerceAtMost(1f)
+            return
+        }
         if (updateMetrics) {
             lastFrameTimeMs = lastFrameTimeMs * 0.88f + (rawDt * 1000f).coerceIn(1f, 200f) * 0.12f
             footFpsSmoothed = footFpsSmoothed * 0.9f + (1f / dt).coerceAtMost(120f) * 0.1f
@@ -759,6 +807,70 @@ class GameSimulation(
             playerY = 0f
             playerVy = 0f
         }
+
+        updatePlayerAnimationState(dt)
+    }
+
+    fun playPlayerAnim(clip: String, loop: Boolean, lockSec: Float = 0f, forceRestart: Boolean = false) {
+        if (!forceRestart && playerAnimClip == clip && playerAnimLoop == loop) return
+        playerPrevAnimClip = playerAnimClip
+        playerPrevAnimTime = playerAnimTime
+        playerPrevAnimLoop = playerAnimLoop
+        playerAnimClip = clip
+        playerAnimTime = 0f
+        playerAnimLoop = loop
+        playerAnimBlendAlpha = 0f
+        if (lockSec > 0f) playerActionLockTimer = lockSec
+    }
+
+    fun choosePlayerLocomotionClip(): String {
+        if (!isGrounded) return SurvivorAnimClips.JUMP
+
+        if (isCrouching || isSliding) {
+            return if (moveSpeed > 0.55f) SurvivorAnimClips.CROUCH_WALK else SurvivorAnimClips.CROUCH_IDLE
+        }
+
+        if (moveSpeed > 0.55f) {
+            val fX = -sin(playerYaw)
+            val fZ = -cos(playerYaw)
+            val rX = cos(playerYaw)
+            val rZ = -sin(playerYaw)
+            val fwdVel = playerVx * fX + playerVz * fZ
+            val rightVel = playerVx * rX + playerVz * rZ
+            return when {
+                abs(rightVel) > abs(fwdVel) * 1.15f && abs(rightVel) > 0.45f ->
+                    if (rightVel < 0f) SurvivorAnimClips.STRAFE_LEFT else SurvivorAnimClips.STRAFE_RIGHT
+                fwdVel < -0.45f -> SurvivorAnimClips.WALK_BACK
+                isSprinting && moveSpeed > 6.6f -> SurvivorAnimClips.SPRINT
+                moveSpeed > 4.2f && !isAiming -> SurvivorAnimClips.RUN
+                else -> SurvivorAnimClips.WALK
+            }
+        }
+
+        return if (isAiming) SurvivorAnimClips.AIM else SurvivorAnimClips.IDLE
+    }
+
+    private fun updatePlayerAnimationState(dt: Float) {
+        val animRate = if (isReloading && reloadTotal > 0.1f) {
+            (2.2f / reloadTotal).coerceIn(0.75f, 1.5f)
+        } else {
+            1f
+        }
+        playerAnimTime += dt * animRate
+        playerPrevAnimTime += dt
+        playerAnimBlendAlpha = (playerAnimBlendAlpha + dt * 7.5f).coerceAtMost(1f)
+        if (playerActionLockTimer > 0f) {
+            playerActionLockTimer = (playerActionLockTimer - dt).coerceAtLeast(0f)
+        }
+
+        if (isReloading) {
+            playPlayerAnim(SurvivorAnimClips.RELOAD, loop = false, lockSec = reloadTimer.coerceAtLeast(0.1f))
+            return
+        }
+        if (playerActionLockTimer > 0f) return
+
+        val locoClip = choosePlayerLocomotionClip()
+        playPlayerAnim(locoClip, loop = locoClip != SurvivorAnimClips.JUMP)
     }
 
     private fun updateVehicleDriving(v: VehicleEntity, dt: Float) {
@@ -945,6 +1057,7 @@ class GameSimulation(
         if (spec.isMelee) {
             fireCooldown = 60f / spec.fireRateRpm
             meleeSwingTimer = 0.28f
+            playPlayerAnim(SurvivorAnimClips.SHOOT, loop = false, lockSec = 0.36f, forceRestart = true)
             soundEngine.playWeaponFire(spec)
             performMeleeCleave(spec)
             return
@@ -961,6 +1074,12 @@ class GameSimulation(
         recoilKick = (recoilKick + spec.recoilPitch * 2.2f).coerceAtMost(0.22f)
         screenShake = (screenShake + spec.recoilPitch * 4.5f).coerceAtMost(0.45f)
         camPitch = (camPitch - spec.recoilPitch * 0.35f).coerceIn(-0.42f, 0.72f)
+        if (spec.isAutomatic && playerAnimClip == SurvivorAnimClips.SHOOT) {
+            playerActionLockTimer = 0.26f
+            playerAnimLoop = true
+        } else {
+            playPlayerAnim(SurvivorAnimClips.SHOOT, loop = spec.isAutomatic, lockSec = 0.28f, forceRestart = true)
+        }
         soundEngine.playWeaponFire(spec)
 
         // Muzzle flash light
@@ -1264,6 +1383,9 @@ class GameSimulation(
         if (health <= 0f) {
             playerDead = true
             inputFiring = false
+            playPlayerAnim(SurvivorAnimClips.DEATH, loop = false, lockSec = 2.5f, forceRestart = true)
+        } else if (!isReloading && playerActionLockTimer <= 0.1f) {
+            playPlayerAnim(SurvivorAnimClips.HIT_REACT, loop = false, lockSec = 0.42f, forceRestart = true)
         }
     }
 
@@ -1606,11 +1728,13 @@ class GameSimulation(
         isReloading = true
         reloadTotal = spec.reloadSeconds
         reloadTimer = spec.reloadSeconds
+        playPlayerAnim(SurvivorAnimClips.RELOAD, loop = false, lockSec = spec.reloadSeconds, forceRestart = true)
         soundEngine.playReload()
     }
 
     private fun completeReload() {
         isReloading = false
+        playerActionLockTimer = 0f
         val spec = WeaponCatalog.get(currentWeaponId)
         val level = upgradeMap[spec.id] ?: 1
         val maxMag = WeaponCatalog.upgradedMag(spec, level)
@@ -1626,6 +1750,7 @@ class GameSimulation(
         if (weaponId !in unlockedWeapons) return
         currentWeaponId = weaponId
         isReloading = false
+        playerActionLockTimer = 0f
         fireCooldown = 0.12f
         pushHudSnapshot()
     }
@@ -1636,6 +1761,7 @@ class GameSimulation(
         val idx = list.indexOf(currentWeaponId)
         currentWeaponId = list[(idx + 1) % list.size]
         isReloading = false
+        playerActionLockTimer = 0f
         pushHudSnapshot()
     }
 
@@ -1657,6 +1783,7 @@ class GameSimulation(
             playerVy = 8.4f
             isGrounded = false
             isCrouching = false
+            playPlayerAnim(SurvivorAnimClips.JUMP, loop = false, lockSec = 0.75f, forceRestart = true)
         }
     }
 
@@ -1665,6 +1792,7 @@ class GameSimulation(
         val knife = WeaponCatalog.get("knife")
         meleeSwingTimer = 0.28f
         fireCooldown = 0.42f
+        playPlayerAnim(SurvivorAnimClips.SHOOT, loop = false, lockSec = 0.36f, forceRestart = true)
         soundEngine.playWeaponFire(knife)
         performMeleeCleave(knife)
     }

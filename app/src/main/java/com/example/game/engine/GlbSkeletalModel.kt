@@ -10,7 +10,6 @@ import android.util.Log
 import org.json.JSONObject
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
-import kotlin.math.abs
 import kotlin.math.acos
 import kotlin.math.cos
 import kotlin.math.sin
@@ -19,8 +18,10 @@ import kotlin.math.sqrt
 /**
  * Pure Kotlin OpenGL ES 3.0 glTF 2.0 / GLB skeletal mesh & animation player.
  * Supports:
- * - Uncompressed GLB v2 binary assets (POSITION, NORMAL, TEXCOORD_0, JOINTS_0 ubyte/ushort, WEIGHTS_0)
- * - Hierarchical 65-joint Mixamo-style skinning exported as compact 3x4 row vec4 uniforms (195 vec4 < ES 3.0 256 limit)
+ * - Uncompressed GLB v2 binary assets (both tightly packed and interleaved bufferView byteStride)
+ * - Skinned mesh primitive (POSITION, NORMAL, TEXCOORD_0, JOINTS_0 ubyte/ushort, WEIGHTS_0)
+ * - Attached rigid sub-meshes parented to skeleton bones (e.g. Survivor's multi-part rifle in Hand_R)
+ * - Hierarchical skinning exported as compact 3x4 row vec4 uniforms (<= 195 vec4 < ES 3.0 256 limit)
  * - Smooth keyframe LINEAR/SLERP sampling and cross-fade blending between any two clips
  * - Zero runtime heap allocations during frame pose evaluation
  */
@@ -28,6 +29,7 @@ class GlbSkeletalModel(
     val vaoId: Int,
     private val vboIds: IntArray,
     val indexCount: Int,
+    val indexed: Boolean,
     val textureId: Int,
     val jointCount: Int,
     private val nodeCount: Int,
@@ -38,7 +40,8 @@ class GlbSkeletalModel(
     private val baseR: FloatArray, // nodeCount * 4 (x,y,z,w)
     private val baseS: FloatArray, // nodeCount * 3
     private val inverseBindMatrices: FloatArray, // jointCount * 16 (column-major)
-    private val clips: Map<String, AnimClip>
+    private val clips: Map<String, AnimClip>,
+    val attachedParts: List<AttachedPart> = emptyList()
 ) {
     class AnimChannel(
         val nodeIndex: Int,
@@ -51,6 +54,19 @@ class GlbSkeletalModel(
         val name: String,
         val duration: Float,
         val channels: Array<AnimChannel>
+    )
+
+    class AttachedPart(
+        val nodeIndex: Int,
+        val vaoId: Int,
+        val vboIds: IntArray,
+        val drawCount: Int,
+        val indexed: Boolean,
+        val colorR: Float,
+        val colorG: Float,
+        val colorB: Float,
+        val metallic: Float,
+        val roughness: Float
     )
 
     // Reusable scratch buffers for zero-GC evaluation
@@ -69,6 +85,14 @@ class GlbSkeletalModel(
     fun clipDuration(name: String): Float = clips[name]?.duration ?: 1.0f
 
     fun clipNames(): Set<String> = clips.keys
+
+    fun getNodeWorldMatrix(nodeIndex: Int, outMat16: FloatArray) {
+        if (nodeIndex in 0 until nodeCount) {
+            System.arraycopy(worldMats, nodeIndex * 16, outMat16, 0, 16)
+        } else {
+            Matrix.setIdentityM(outMat16, 0)
+        }
+    }
 
     /**
      * Evaluates either a single clip or a smooth cross-fade blend between prevClip -> clip,
@@ -117,7 +141,7 @@ class GlbSkeletalModel(
             }
         }
 
-        // Compute world matrices in topological parent -> child order
+        // Compute world matrices in topological parent -> child order (updates joints AND attached weapon nodes!)
         for (idx in topoOrder.indices) {
             val n = topoOrder[idx]
             val tOff = n * 3
@@ -168,13 +192,32 @@ class GlbSkeletalModel(
     fun draw() {
         if (indexCount <= 0) return
         GLES30.glBindVertexArray(vaoId)
-        GLES30.glDrawElements(GLES30.GL_TRIANGLES, indexCount, GLES30.GL_UNSIGNED_INT, 0)
+        if (indexed) {
+            GLES30.glDrawElements(GLES30.GL_TRIANGLES, indexCount, GLES30.GL_UNSIGNED_INT, 0)
+        } else {
+            GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, indexCount)
+        }
+        GLES30.glBindVertexArray(0)
+    }
+
+    fun drawAttachedPart(part: AttachedPart) {
+        if (part.drawCount <= 0) return
+        GLES30.glBindVertexArray(part.vaoId)
+        if (part.indexed) {
+            GLES30.glDrawElements(GLES30.GL_TRIANGLES, part.drawCount, GLES30.GL_UNSIGNED_INT, 0)
+        } else {
+            GLES30.glDrawArrays(GLES30.GL_TRIANGLES, 0, part.drawCount)
+        }
         GLES30.glBindVertexArray(0)
     }
 
     fun release() {
         GLES30.glDeleteBuffers(vboIds.size, vboIds, 0)
         GLES30.glDeleteVertexArrays(1, intArrayOf(vaoId), 0)
+        for (part in attachedParts) {
+            GLES30.glDeleteBuffers(part.vboIds.size, part.vboIds, 0)
+            GLES30.glDeleteVertexArrays(1, intArrayOf(part.vaoId), 0)
+        }
         if (textureId != 0) GLES30.glDeleteTextures(1, intArrayOf(textureId), 0)
     }
 
@@ -306,17 +349,24 @@ class GlbSkeletalModel(
         private const val TAG = "GlbSkeletalModel"
         const val MAX_JOINTS = 65
 
+        private data class AccessorSpan(
+            val offset: Int,
+            val count: Int,
+            val componentType: Int,
+            val stride: Int
+        )
+
         fun loadFromAssets(context: Context, assetPath: String): GlbSkeletalModel? {
             return try {
                 val bytes = context.assets.open(assetPath).use { it.readBytes() }
-                parseAndUpload(bytes)
+                parseAndUpload(bytes, assetPath)
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to load GLB $assetPath: ${e.message}", e)
                 null
             }
         }
 
-        private fun parseAndUpload(bytes: ByteArray): GlbSkeletalModel? {
+        private fun parseAndUpload(bytes: ByteArray, label: String): GlbSkeletalModel? {
             val buf = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
             val magic = buf.int
             val version = buf.int
@@ -337,7 +387,7 @@ class GlbSkeletalModel(
             buf.position(buf.position() + jsonLen)
 
             // Chunk 1: BIN
-            val binLen = buf.int
+            buf.int // binLen
             val binType = buf.int
             if (binType != 0x004E4942) {
                 Log.e(TAG, "Second chunk is not BIN")
@@ -347,104 +397,238 @@ class GlbSkeletalModel(
             val root = JSONObject(jsonStr)
             val bufferViews = root.getJSONArray("bufferViews")
             val accessors = root.getJSONArray("accessors")
+            val meshesArr = root.getJSONArray("meshes")
+            val nodesArr = root.getJSONArray("nodes")
 
-            fun accessorByteRange(accIdx: Int): Triple<Int, Int, Int> {
+            fun accessorSpan(accIdx: Int, elemBytes: Int): AccessorSpan {
                 val acc = accessors.getJSONObject(accIdx)
                 val bv = bufferViews.getJSONObject(acc.getInt("bufferView"))
                 val offset = binStart + bv.optInt("byteOffset", 0) + acc.optInt("byteOffset", 0)
                 val count = acc.getInt("count")
                 val compType = acc.getInt("componentType")
-                return Triple(offset, count, compType)
+                val stride = bv.optInt("byteStride", 0).let { if (it > 0) it else elemBytes }
+                return AccessorSpan(offset, count, compType, stride)
             }
 
-            // Mesh primitive 0
-            val prim = root.getJSONArray("meshes").getJSONObject(0).getJSONArray("primitives").getJSONObject(0)
-            val attrs = prim.getJSONObject("attributes")
-            val posAcc = accessorByteRange(attrs.getInt("POSITION"))
-            val normAcc = accessorByteRange(attrs.getInt("NORMAL"))
-            val uvAcc = accessorByteRange(attrs.getInt("TEXCOORD_0"))
-            val jointsAcc = accessorByteRange(attrs.getInt("JOINTS_0"))
-            val weightsAcc = accessorByteRange(attrs.getInt("WEIGHTS_0"))
-            val idxAcc = accessorByteRange(prim.getInt("indices"))
-
-            val vertCount = posAcc.second
-            val indexCount = idxAcc.second
-
-            fun makeDirectFloat(off: Int, floats: Int): ByteBuffer {
-                val out = ByteBuffer.allocateDirect(floats * 4).order(ByteOrder.nativeOrder())
-                out.put(bytes, off, floats * 4)
-                out.position(0)
-                return out
-            }
-
-            fun makeDirectBytes(off: Int, byteCount: Int): ByteBuffer {
-                val out = ByteBuffer.allocateDirect(byteCount).order(ByteOrder.nativeOrder())
-                out.put(bytes, off, byteCount)
-                out.position(0)
-                return out
-            }
-
-            // Convert indices to uint32 if source is uint16
-            val indexBuf = when (idxAcc.third) {
-                5125 -> makeDirectBytes(idxAcc.first, indexCount * 4)
-                5123 -> {
-                    val out = ByteBuffer.allocateDirect(indexCount * 4).order(ByteOrder.nativeOrder())
-                    val src = ByteBuffer.wrap(bytes, idxAcc.first, indexCount * 2).order(ByteOrder.LITTLE_ENDIAN)
-                    repeat(indexCount) { out.putInt(src.short.toInt() and 0xFFFF) }
-                    out.position(0)
-                    out
+            fun extractTightBuffer(span: AccessorSpan, elemBytes: Int): ByteBuffer {
+                val out = ByteBuffer.allocateDirect(span.count * elemBytes).order(ByteOrder.nativeOrder())
+                if (span.stride == elemBytes) {
+                    out.put(bytes, span.offset, span.count * elemBytes)
+                } else {
+                    var srcOff = span.offset
+                    for (i in 0 until span.count) {
+                        out.put(bytes, srcOff, elemBytes)
+                        srcOff += span.stride
+                    }
                 }
-                else -> return null
+                out.position(0)
+                return out
             }
 
-            val jointsGlType = when (jointsAcc.third) {
+            fun extractIndexBuffer(idxAccIdx: Int): Pair<ByteBuffer, Int>? {
+                val span = accessorSpan(idxAccIdx, 4)
+                val elemBytes = when (span.componentType) {
+                    5125 -> 4
+                    5123 -> 2
+                    else -> return null
+                }
+                val realSpan = AccessorSpan(span.offset, span.count, span.componentType, if (span.stride == 4 && elemBytes == 2) 2 else span.stride)
+                val out = ByteBuffer.allocateDirect(realSpan.count * 4).order(ByteOrder.nativeOrder())
+                if (elemBytes == 4) {
+                    if (realSpan.stride == 4) {
+                        out.put(bytes, realSpan.offset, realSpan.count * 4)
+                    } else {
+                        val src = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+                        for (i in 0 until realSpan.count) {
+                            out.putInt(src.getInt(realSpan.offset + i * realSpan.stride))
+                        }
+                    }
+                } else {
+                    val src = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+                    for (i in 0 until realSpan.count) {
+                        out.putInt(src.getShort(realSpan.offset + i * realSpan.stride).toInt() and 0xFFFF)
+                    }
+                }
+                out.position(0)
+                return out to realSpan.count
+            }
+
+            // Locate primary skinned mesh node (or mesh 0 by default)
+            var skinnedMeshIdx = 0
+            for (ni in 0 until nodesArr.length()) {
+                val n = nodesArr.getJSONObject(ni)
+                if (n.has("mesh") && n.has("skin")) {
+                    skinnedMeshIdx = n.getInt("mesh")
+                    break
+                }
+            }
+
+            // Mesh primitive 0 (main rigged character)
+            val prim = meshesArr.getJSONObject(skinnedMeshIdx).getJSONArray("primitives").getJSONObject(0)
+            val attrs = prim.getJSONObject("attributes")
+            val posSpan = accessorSpan(attrs.getInt("POSITION"), 12)
+            val normSpan = accessorSpan(attrs.getInt("NORMAL"), 12)
+            val uvSpan = accessorSpan(attrs.getInt("TEXCOORD_0"), 8)
+            val jointsAccRaw = accessors.getJSONObject(attrs.getInt("JOINTS_0"))
+            val jointsComp = jointsAccRaw.getInt("componentType")
+            val jointsGlType = when (jointsComp) {
                 5121 -> GLES30.GL_UNSIGNED_BYTE
                 5123 -> GLES30.GL_UNSIGNED_SHORT
                 else -> return null
             }
-            val jointsStride = if (jointsAcc.third == 5121) 4 else 8
+            val jointsElemBytes = if (jointsComp == 5121) 4 else 8
+            val jointsSpan = accessorSpan(attrs.getInt("JOINTS_0"), jointsElemBytes)
+            val weightsSpan = accessorSpan(attrs.getInt("WEIGHTS_0"), 16)
 
-            // Upload VAO + VBOs
+            val vertCount = posSpan.count
+            val hasIndices = prim.has("indices")
+            val idxPair = if (hasIndices) extractIndexBuffer(prim.getInt("indices")) ?: return null else null
+            val drawCount = idxPair?.second ?: vertCount
+
+            // Upload main skinned VAO + VBOs
             val vao = IntArray(1)
-            val vbos = IntArray(6) // pos, norm, uv, joints, weights, indices
+            val vbos = IntArray(if (hasIndices) 6 else 5)
             GLES30.glGenVertexArrays(1, vao, 0)
-            GLES30.glGenBuffers(6, vbos, 0)
+            GLES30.glGenBuffers(vbos.size, vbos, 0)
             GLES30.glBindVertexArray(vao[0])
 
             GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, vbos[0])
-            GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, vertCount * 12, makeDirectFloat(posAcc.first, vertCount * 3), GLES30.GL_STATIC_DRAW)
+            GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, vertCount * 12, extractTightBuffer(posSpan, 12), GLES30.GL_STATIC_DRAW)
             GLES30.glEnableVertexAttribArray(0)
             GLES30.glVertexAttribPointer(0, 3, GLES30.GL_FLOAT, false, 12, 0)
 
             GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, vbos[1])
-            GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, vertCount * 12, makeDirectFloat(normAcc.first, vertCount * 3), GLES30.GL_STATIC_DRAW)
+            GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, vertCount * 12, extractTightBuffer(normSpan, 12), GLES30.GL_STATIC_DRAW)
             GLES30.glEnableVertexAttribArray(1)
             GLES30.glVertexAttribPointer(1, 3, GLES30.GL_FLOAT, false, 12, 0)
 
             GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, vbos[2])
-            GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, vertCount * 8, makeDirectFloat(uvAcc.first, vertCount * 2), GLES30.GL_STATIC_DRAW)
+            GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, vertCount * 8, extractTightBuffer(uvSpan, 8), GLES30.GL_STATIC_DRAW)
             GLES30.glEnableVertexAttribArray(2)
             GLES30.glVertexAttribPointer(2, 2, GLES30.GL_FLOAT, false, 8, 0)
 
             GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, vbos[3])
-            GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, vertCount * jointsStride, makeDirectBytes(jointsAcc.first, vertCount * jointsStride), GLES30.GL_STATIC_DRAW)
+            GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, vertCount * jointsElemBytes, extractTightBuffer(jointsSpan, jointsElemBytes), GLES30.GL_STATIC_DRAW)
             GLES30.glEnableVertexAttribArray(3)
-            GLES30.glVertexAttribIPointer(3, 4, jointsGlType, jointsStride, 0)
+            GLES30.glVertexAttribIPointer(3, 4, jointsGlType, jointsElemBytes, 0)
 
             GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, vbos[4])
-            GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, vertCount * 16, makeDirectFloat(weightsAcc.first, vertCount * 4), GLES30.GL_STATIC_DRAW)
+            GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, vertCount * 16, extractTightBuffer(weightsSpan, 16), GLES30.GL_STATIC_DRAW)
             GLES30.glEnableVertexAttribArray(4)
             GLES30.glVertexAttribPointer(4, 4, GLES30.GL_FLOAT, false, 16, 0)
 
-            GLES30.glBindBuffer(GLES30.GL_ELEMENT_ARRAY_BUFFER, vbos[5])
-            GLES30.glBufferData(GLES30.GL_ELEMENT_ARRAY_BUFFER, indexCount * 4, indexBuf, GLES30.GL_STATIC_DRAW)
+            if (idxPair != null) {
+                GLES30.glBindBuffer(GLES30.GL_ELEMENT_ARRAY_BUFFER, vbos[5])
+                GLES30.glBufferData(GLES30.GL_ELEMENT_ARRAY_BUFFER, drawCount * 4, idxPair.first, GLES30.GL_STATIC_DRAW)
+            }
             GLES30.glBindVertexArray(0)
 
-            // Decode embedded base color texture (img[0]) downsampled to max 1024px for mobile VRAM speed
+            // Parse any attached rigid sub-meshes (e.g., rifle parts parented under Hand_R)
+            val materialsArr = root.optJSONArray("materials")
+            val attachedParts = ArrayList<AttachedPart>()
+            for (ni in 0 until nodesArr.length()) {
+                val n = nodesArr.getJSONObject(ni)
+                if (!n.has("mesh") || n.has("skin")) continue
+                val meshIdx = n.getInt("mesh")
+                val prims = meshesArr.getJSONObject(meshIdx).getJSONArray("primitives")
+                for (pi in 0 until prims.length()) {
+                    val p = prims.getJSONObject(pi)
+                    val pAttrs = p.getJSONObject("attributes")
+                    val pPosSpan = accessorSpan(pAttrs.getInt("POSITION"), 12)
+                    val pCount = pPosSpan.count
+                    val pNormBuf = if (pAttrs.has("NORMAL")) {
+                        extractTightBuffer(accessorSpan(pAttrs.getInt("NORMAL"), 12), 12)
+                    } else {
+                        ByteBuffer.allocateDirect(pCount * 12).order(ByteOrder.nativeOrder()).apply {
+                            repeat(pCount) { putFloat(0f); putFloat(1f); putFloat(0f) }
+                            position(0)
+                        }
+                    }
+                    val pUvBuf = if (pAttrs.has("TEXCOORD_0")) {
+                        extractTightBuffer(accessorSpan(pAttrs.getInt("TEXCOORD_0"), 8), 8)
+                    } else {
+                        ByteBuffer.allocateDirect(pCount * 8).order(ByteOrder.nativeOrder()).apply {
+                            position(0)
+                        }
+                    }
+                    val pColBuf = ByteBuffer.allocateDirect(pCount * 12).order(ByteOrder.nativeOrder()).apply {
+                        repeat(pCount) { putFloat(1f); putFloat(1f); putFloat(1f) }
+                        position(0)
+                    }
+
+                    val pHasIdx = p.has("indices")
+                    val pIdxPair = if (pHasIdx) extractIndexBuffer(p.getInt("indices")) else null
+                    val pDrawCount = pIdxPair?.second ?: pCount
+
+                    val pVao = IntArray(1)
+                    val pVbos = IntArray(if (pHasIdx) 5 else 4)
+                    GLES30.glGenVertexArrays(1, pVao, 0)
+                    GLES30.glGenBuffers(pVbos.size, pVbos, 0)
+                    GLES30.glBindVertexArray(pVao[0])
+
+                    GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, pVbos[0])
+                    GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, pCount * 12, extractTightBuffer(pPosSpan, 12), GLES30.GL_STATIC_DRAW)
+                    GLES30.glEnableVertexAttribArray(0)
+                    GLES30.glVertexAttribPointer(0, 3, GLES30.GL_FLOAT, false, 12, 0)
+
+                    GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, pVbos[1])
+                    GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, pCount * 12, pNormBuf, GLES30.GL_STATIC_DRAW)
+                    GLES30.glEnableVertexAttribArray(1)
+                    GLES30.glVertexAttribPointer(1, 3, GLES30.GL_FLOAT, false, 12, 0)
+
+                    GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, pVbos[2])
+                    GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, pCount * 8, pUvBuf, GLES30.GL_STATIC_DRAW)
+                    GLES30.glEnableVertexAttribArray(2)
+                    GLES30.glVertexAttribPointer(2, 2, GLES30.GL_FLOAT, false, 8, 0)
+
+                    GLES30.glBindBuffer(GLES30.GL_ARRAY_BUFFER, pVbos[3])
+                    GLES30.glBufferData(GLES30.GL_ARRAY_BUFFER, pCount * 12, pColBuf, GLES30.GL_STATIC_DRAW)
+                    GLES30.glEnableVertexAttribArray(3)
+                    GLES30.glVertexAttribPointer(3, 3, GLES30.GL_FLOAT, false, 12, 0)
+
+                    if (pIdxPair != null) {
+                        GLES30.glBindBuffer(GLES30.GL_ELEMENT_ARRAY_BUFFER, pVbos[4])
+                        GLES30.glBufferData(GLES30.GL_ELEMENT_ARRAY_BUFFER, pDrawCount * 4, pIdxPair.first, GLES30.GL_STATIC_DRAW)
+                    }
+                    GLES30.glBindVertexArray(0)
+
+                    var cr = 0.25f; var cg = 0.26f; var cb = 0.28f
+                    var met = 0.5f; var rough = 0.5f
+                    val matIdx = p.optInt("material", -1)
+                    if (matIdx >= 0 && materialsArr != null && matIdx < materialsArr.length()) {
+                        val pbr = materialsArr.getJSONObject(matIdx).optJSONObject("pbrMetallicRoughness")
+                        if (pbr != null) {
+                            met = pbr.optDouble("metallicFactor", 0.5).toFloat()
+                            rough = pbr.optDouble("roughnessFactor", 0.5).toFloat()
+                            pbr.optJSONArray("baseColorFactor")?.let { cf ->
+                                cr = cf.optDouble(0, 0.5).toFloat()
+                                cg = cf.optDouble(1, 0.5).toFloat()
+                                cb = cf.optDouble(2, 0.5).toFloat()
+                            }
+                        }
+                    }
+
+                    attachedParts.add(
+                        AttachedPart(
+                            nodeIndex = ni,
+                            vaoId = pVao[0],
+                            vboIds = pVbos,
+                            drawCount = pDrawCount,
+                            indexed = pIdxPair != null,
+                            colorR = cr,
+                            colorG = cg,
+                            colorB = cb,
+                            metallic = met,
+                            roughness = rough
+                        )
+                    )
+                }
+            }
+
+            // Decode embedded base color texture (img[0])
             val texId = uploadEmbeddedBaseColorTexture(root, bytes, binStart)
 
             // Parse nodes hierarchy
-            val nodesArr = root.getJSONArray("nodes")
             val nodeCount = nodesArr.length()
             val parents = IntArray(nodeCount) { -1 }
             val baseT = FloatArray(nodeCount * 3)
@@ -497,10 +681,15 @@ class GlbSkeletalModel(
             val jointsJson = skin.getJSONArray("joints")
             val jointCount = jointsJson.length().coerceAtMost(MAX_JOINTS)
             val jointNodeIndices = IntArray(jointCount) { jointsJson.getInt(it) }
-            val ibmAcc = accessorByteRange(skin.getInt("inverseBindMatrices"))
-            val ibmSrc = ByteBuffer.wrap(bytes, ibmAcc.first, jointCount * 64).order(ByteOrder.LITTLE_ENDIAN)
+            val ibmSpan = accessorSpan(skin.getInt("inverseBindMatrices"), 64)
+            val ibmSrc = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
             val ibm = FloatArray(jointCount * 16)
-            for (i in ibm.indices) ibm[i] = ibmSrc.float
+            for (j in 0 until jointCount) {
+                val baseOff = ibmSpan.offset + j * ibmSpan.stride
+                for (f in 0 until 16) {
+                    ibm[j * 16 + f] = ibmSrc.getFloat(baseOff + f * 4)
+                }
+            }
 
             // Parse all animations
             val clips = LinkedHashMap<String, AnimClip>()
@@ -521,24 +710,34 @@ class GlbSkeletalModel(
                         if (path != "rotation" && path != "translation") continue
                         val nodeIdx = target.getInt("node")
                         val sampler = samplers.getJSONObject(chObj.getInt("sampler"))
-                        val timeAcc = accessorByteRange(sampler.getInt("input"))
-                        val valAcc = accessorByteRange(sampler.getInt("output"))
-                        val tBuf = ByteBuffer.wrap(bytes, timeAcc.first, timeAcc.second * 4).order(ByteOrder.LITTLE_ENDIAN)
-                        val times = FloatArray(timeAcc.second) { tBuf.float }
-                        if (times.isNotEmpty() && times.last() > maxDur) maxDur = times.last()
+                        val timeSpan = accessorSpan(sampler.getInt("input"), 4)
                         val strideFloats = if (path == "rotation") 4 else 3
-                        val vBuf = ByteBuffer.wrap(bytes, valAcc.first, valAcc.second * strideFloats * 4).order(ByteOrder.LITTLE_ENDIAN)
-                        val values = FloatArray(valAcc.second * strideFloats) { vBuf.float }
+                        val valSpan = accessorSpan(sampler.getInt("output"), strideFloats * 4)
+
+                        val bb = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+                        val times = FloatArray(timeSpan.count) { idx ->
+                            bb.getFloat(timeSpan.offset + idx * timeSpan.stride)
+                        }
+                        if (times.isNotEmpty() && times.last() > maxDur) maxDur = times.last()
+
+                        val values = FloatArray(valSpan.count * strideFloats)
+                        for (idx in 0 until valSpan.count) {
+                            val srcOff = valSpan.offset + idx * valSpan.stride
+                            val dstOff = idx * strideFloats
+                            for (c in 0 until strideFloats) {
+                                values[dstOff + c] = bb.getFloat(srcOff + c * 4)
+                            }
+                        }
                         channelList.add(AnimChannel(nodeIdx, path == "rotation", times, values))
                     }
                     clips[animName] = AnimClip(animName, maxDur, channelList.toTypedArray())
                 }
             }
 
-            Log.i(TAG, "Loaded GLB: verts=$vertCount tris=${indexCount / 3} joints=$jointCount clips=${clips.keys}")
+            Log.i(TAG, "Loaded GLB '$label': verts=$vertCount drawCount=$drawCount attached=${attachedParts.size} joints=$jointCount clips=${clips.keys}")
             return GlbSkeletalModel(
-                vao[0], vbos, indexCount, texId, jointCount, nodeCount,
-                jointNodeIndices, topoOrder, parents, baseT, baseR, baseS, ibm, clips
+                vao[0], vbos, drawCount, hasIndices, texId, jointCount, nodeCount,
+                jointNodeIndices, topoOrder, parents, baseT, baseR, baseS, ibm, clips, attachedParts
             )
         }
 
@@ -562,7 +761,8 @@ class GlbSkeletalModel(
                     val off = binStart + bv.optInt("byteOffset", 0)
                     val len = bv.getInt("byteLength")
                     val opts = BitmapFactory.Options().apply {
-                        inSampleSize = 2 // 2K -> crisp 1K mobile texture (4x lower VRAM, fast load)
+                        // Keep <=600KB textures at full resolution, downsample huge 2K textures to 1K
+                        inSampleSize = if (len > 600_000) 2 else 1
                         inPreferredConfig = Bitmap.Config.ARGB_8888
                     }
                     bmp = BitmapFactory.decodeByteArray(bytes, off, len, opts)

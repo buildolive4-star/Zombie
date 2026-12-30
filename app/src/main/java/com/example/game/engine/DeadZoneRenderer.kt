@@ -35,6 +35,7 @@ class DeadZoneRenderer(
     private lateinit var zombieNormalRig: ArticulatedRig
     private lateinit var zombieArmoredRig: ArticulatedRig
     private var zombieGlb: GlbSkeletalModel? = null
+    private var survivorGlb: GlbSkeletalModel? = null
     private lateinit var vehicleMeshes: Map<VehicleType, GpuMesh>
     private lateinit var unitBox: GpuMesh
     private lateinit var skyDome: GpuMesh
@@ -46,6 +47,8 @@ class DeadZoneRenderer(
     private val vpMatrix = FloatArray(16)
     private val mvpMatrix = FloatArray(16)
     private val modelMatrix = FloatArray(16)
+    private val playerModelMatrix = FloatArray(16)
+    private val partNodeMatrix = FloatArray(16)
 
     // Uniform locations
     private var uMVP = 0; private var uModel = 0; private var uTex = 0; private var uCamPos = 0
@@ -164,6 +167,7 @@ class DeadZoneRenderer(
         zombieNormalRig = SculptedMeshes.buildZombieRig(armored = false)
         zombieArmoredRig = SculptedMeshes.buildZombieRig(armored = true)
         zombieGlb = GlbSkeletalModel.loadFromAssets(context, "zombie_girl.glb")
+        survivorGlb = GlbSkeletalModel.loadFromAssets(context, "survivor_animated.glb")
         vehicleMeshes = VehicleType.entries.associateWith { SculptedMeshes.buildVehicleMesh(it) }
         unitBox = MeshBuilder.buildUnitBoxMesh()
         skyDome = MeshBuilder.buildSkyDomeMesh()
@@ -394,31 +398,7 @@ class DeadZoneRenderer(
             if (mat == WorldMaterial.FOLIAGE) GLES30.glEnable(GLES30.GL_CULL_FACE)
         }
 
-        // 3. Articulated Characters wearing Cloth Fabric Weave (smooth blended stride & lean)
-        textures.bind(WorldMaterial.CLOTH)
-        GLES30.glUniform3f(uMatProps, 0.04f, 0.82f, 3.0f)
-        GLES30.glUniform3f(uTint, 1f, 1f, 1f)
-        GLES30.glUniform1f(uAlpha, 1f)
-
-        val targetAnimSpeed = (sim.moveSpeed / 6.5f).coerceIn(0f, 1.25f)
-        smoothAnimSpeed += (targetAnimSpeed - smoothAnimSpeed) * (1f - exp(-12f * dt))
-        val targetTorsoPitch = when {
-            sim.isSliding -> -28f
-            sim.isReloading -> -12f
-            sim.recoilKick > 0.02f -> sim.recoilKick * 48f
-            sim.isSprinting && smoothAnimSpeed > 0.2f -> 10f
-            else -> sin(animTime * 2.2f) * 1.4f // idle breathing
-        }
-        smoothTorsoPitch += (targetTorsoPitch - smoothTorsoPitch) * (1f - exp(-14f * dt))
-
-        if (sim.activeVehicle == null) {
-            val yawDeg = sim.playerYaw * 180f / PI.toFloat()
-            val strideDeg = sin(sim.walkCycle) * 28f * smoothAnimSpeed
-            val bobY = kotlin.math.abs(sin(sim.walkCycle)) * 0.048f * smoothAnimSpeed
-            val crouchScaleY = if (sim.isCrouching) 0.78f else 1.0f
-            drawArticulatedRig(survivorRig, sim.playerX, sim.playerY + bobY, sim.playerZ, yawDeg, smoothTorsoPitch, strideDeg, 1f, crouchScaleY, 1f, 0f)
-        }
-
+        // 3. Articulated & Rigged GLB Characters (Survivor + Zombies)
         val activeFlashStrength: Float
         val activeFlashX: Float
         val activeFlashY: Float
@@ -443,9 +423,35 @@ class DeadZoneRenderer(
             }
         }
 
+        val surv = survivorGlb
+        var survivorDrawnSkinned = false
+        if (sim.activeVehicle == null && (surv == null || skinnedProgram == 0)) {
+            textures.bind(WorldMaterial.CLOTH)
+            GLES30.glUniform3f(uMatProps, 0.04f, 0.82f, 3.0f)
+            GLES30.glUniform3f(uTint, 1f, 1f, 1f)
+            GLES30.glUniform1f(uAlpha, 1f)
+
+            val targetAnimSpeed = (sim.moveSpeed / 6.5f).coerceIn(0f, 1.25f)
+            smoothAnimSpeed += (targetAnimSpeed - smoothAnimSpeed) * (1f - exp(-12f * dt))
+            val targetTorsoPitch = when {
+                sim.isSliding -> -28f
+                sim.isReloading -> -12f
+                sim.recoilKick > 0.02f -> sim.recoilKick * 48f
+                sim.isSprinting && smoothAnimSpeed > 0.2f -> 10f
+                else -> sin(animTime * 2.2f) * 1.4f
+            }
+            smoothTorsoPitch += (targetTorsoPitch - smoothTorsoPitch) * (1f - exp(-14f * dt))
+
+            val yawDeg = sim.playerYaw * 180f / PI.toFloat()
+            val strideDeg = sin(sim.walkCycle) * 28f * smoothAnimSpeed
+            val bobY = kotlin.math.abs(sin(sim.walkCycle)) * 0.048f * smoothAnimSpeed
+            val crouchScaleY = if (sim.isCrouching) 0.78f else 1.0f
+            drawArticulatedRig(survivorRig, sim.playerX, sim.playerY + bobY, sim.playerZ, yawDeg, smoothTorsoPitch, strideDeg, 1f, crouchScaleY, 1f, 0f)
+        }
+
         val glb = zombieGlb
+        visibleZombieCandidates.clear()
         if (glb != null && skinnedProgram != 0) {
-            visibleZombieCandidates.clear()
             for (z in sim.zombies) {
                 val dSq = distSq(z.x, z.z, camPos[0], camPos[2])
                 if (dSq > maxDistSq) continue
@@ -455,27 +461,57 @@ class DeadZoneRenderer(
             if (visibleZombieCandidates.size > 1) {
                 visibleZombieCandidates.sortBy { it.second }
             }
-            val maxGlbZombies = gfx.maxActiveZombies.coerceAtMost(24)
-            val renderCount = visibleZombieCandidates.size.coerceAtMost(maxGlbZombies)
+        }
+        val maxGlbZombies = gfx.maxActiveZombies.coerceAtMost(24)
+        val zombieRenderCount = if (glb != null && skinnedProgram != 0) visibleZombieCandidates.size.coerceAtMost(maxGlbZombies) else 0
+        val drawPlayerSkinned = (sim.activeVehicle == null && surv != null && skinnedProgram != 0)
 
-            if (renderCount > 0) {
-                GLES30.glUseProgram(skinnedProgram)
+        if ((drawPlayerSkinned || zombieRenderCount > 0) && skinnedProgram != 0) {
+            GLES30.glUseProgram(skinnedProgram)
+            GLES30.glUniform1i(uSkTex, 0)
+            GLES30.glUniform3f(uSkCamPos, camPos[0], camPos[1], camPos[2])
+            GLES30.glUniform3f(uSkSunDir, sunX, sunY, sunZ)
+            GLES30.glUniform3f(uSkSunColor, sunR, sunG, sunB.coerceAtLeast(0.32f))
+            GLES30.glUniform3f(uSkSkyColor, horizonR * 0.92f, horizonG * 0.95f, horizonB * 1.04f)
+            GLES30.glUniform3f(uSkGroundColor, 0.16f + dayFactor * 0.14f, 0.16f + dayFactor * 0.12f, 0.14f + dayFactor * 0.08f)
+            GLES30.glUniform3f(uSkFogColor, horizonR, horizonG, horizonB)
+            GLES30.glUniform1f(uSkFogDensity, gfx.fogDensity * fogMult)
+            GLES30.glUniform1f(uSkAmbientBoost, sim.lightningFlash * 0.9f)
+            GLES30.glUniform3f(uSkFlashPos, activeFlashX, activeFlashY, activeFlashZ)
+            GLES30.glUniform3f(uSkFlashColor, activeFlashR, activeFlashG, activeFlashB)
+            GLES30.glUniform1f(uSkFlashStrength, activeFlashStrength)
+
+            if (drawPlayerSkinned && surv != null) {
+                survivorDrawnSkinned = true
+                surv.bindTexture()
+                GLES30.glUniform3f(uSkZombieTint, 1.0f, 1.0f, 1.0f)
+                GLES30.glUniform1f(uSkHitFlash, (sim.damageFlashAlpha * 0.25f).coerceIn(0f, 0.22f))
+
+                surv.evaluatePose(
+                    sim.playerAnimClip, sim.playerAnimTime, sim.playerAnimLoop,
+                    sim.playerPrevAnimClip, sim.playerPrevAnimTime, sim.playerPrevAnimLoop,
+                    sim.playerAnimBlendAlpha, jointRowsBuf
+                )
+                GLES30.glUniform4fv(uSkJointRows, surv.jointCount * 3, jointRowsBuf, 0)
+
+                // Survivor GLB faces +Z; game playerYaw=0 faces -Z, so add +180 degrees; unit height = 1.0 -> 1.78m
+                val pYawDeg = sim.playerYaw * 180f / PI.toFloat() + 180f
+                val pScale = 1.78f
+                Matrix.setIdentityM(playerModelMatrix, 0)
+                Matrix.translateM(playerModelMatrix, 0, sim.playerX, sim.playerY, sim.playerZ)
+                Matrix.rotateM(playerModelMatrix, 0, pYawDeg, 0f, 1f, 0f)
+                Matrix.scaleM(playerModelMatrix, 0, pScale, pScale, pScale)
+                Matrix.multiplyMM(mvpMatrix, 0, vpMatrix, 0, playerModelMatrix, 0)
+                GLES30.glUniformMatrix4fv(uSkMvp, 1, false, mvpMatrix, 0)
+                GLES30.glUniformMatrix4fv(uSkModel, 1, false, playerModelMatrix, 0)
+                surv.draw(); drawCalls++
+            }
+
+            if (zombieRenderCount > 0 && glb != null) {
                 GLES30.glDisable(GLES30.GL_CULL_FACE) // zombie_girl.glb material is doubleSided
                 glb.bindTexture()
-                GLES30.glUniform1i(uSkTex, 0)
-                GLES30.glUniform3f(uSkCamPos, camPos[0], camPos[1], camPos[2])
-                GLES30.glUniform3f(uSkSunDir, sunX, sunY, sunZ)
-                GLES30.glUniform3f(uSkSunColor, sunR, sunG, sunB.coerceAtLeast(0.32f))
-                GLES30.glUniform3f(uSkSkyColor, horizonR * 0.92f, horizonG * 0.95f, horizonB * 1.04f)
-                GLES30.glUniform3f(uSkGroundColor, 0.16f + dayFactor * 0.14f, 0.16f + dayFactor * 0.12f, 0.14f + dayFactor * 0.08f)
-                GLES30.glUniform3f(uSkFogColor, horizonR, horizonG, horizonB)
-                GLES30.glUniform1f(uSkFogDensity, gfx.fogDensity * fogMult)
-                GLES30.glUniform1f(uSkAmbientBoost, sim.lightningFlash * 0.9f)
-                GLES30.glUniform3f(uSkFlashPos, activeFlashX, activeFlashY, activeFlashZ)
-                GLES30.glUniform3f(uSkFlashColor, activeFlashR, activeFlashG, activeFlashB)
-                GLES30.glUniform1f(uSkFlashStrength, activeFlashStrength)
 
-                for (idx in 0 until renderCount) {
+                for (idx in 0 until zombieRenderCount) {
                     val z = visibleZombieCandidates[idx].first
                     // GLB toes point +Z; game yaw=0 faces -Z, so add +180 degrees
                     val yawDeg = z.yaw * 180f / PI.toFloat() + 180f
@@ -511,14 +547,37 @@ class DeadZoneRenderer(
                     GLES30.glUniformMatrix4fv(uSkModel, 1, false, modelMatrix, 0)
                     glb.draw(); drawCalls++
                 }
-
-                // Restore culling & worldProgram cleanly before vehicles/props
                 GLES30.glEnable(GLES30.GL_CULL_FACE)
-                GLES30.glUseProgram(worldProgram)
-                GLES30.glUniform1i(uTex, 0)
             }
-        } else {
+
+            // Restore worldProgram cleanly for attached rifle parts & vehicles/props
+            GLES30.glUseProgram(worldProgram)
+            GLES30.glUniform1i(uTex, 0)
+        }
+
+        // Draw Survivor's attached rifle parts in Hand_R using exact evaluated bone transform
+        if (survivorDrawnSkinned && surv != null && surv.attachedParts.isNotEmpty()) {
+            textures.bind(WorldMaterial.SOLID)
+            GLES30.glUniform1f(uAlpha, 1f)
+            for (part in surv.attachedParts) {
+                surv.getNodeWorldMatrix(part.nodeIndex, partNodeMatrix)
+                Matrix.multiplyMM(modelMatrix, 0, playerModelMatrix, 0, partNodeMatrix, 0)
+                Matrix.multiplyMM(mvpMatrix, 0, vpMatrix, 0, modelMatrix, 0)
+                GLES30.glUniform3f(uTint, part.colorR, part.colorG, part.colorB)
+                GLES30.glUniform3f(uMatProps, part.metallic, part.roughness, 0f)
+                GLES30.glUniformMatrix4fv(uMVP, 1, false, mvpMatrix, 0)
+                GLES30.glUniformMatrix4fv(uModel, 1, false, modelMatrix, 0)
+                surv.drawAttachedPart(part); drawCalls++
+            }
+            GLES30.glUniform3f(uTint, 1f, 1f, 1f)
+        }
+
+        if (glb == null || skinnedProgram == 0) {
             // Fallback procedural rig if GLB fails to load
+            textures.bind(WorldMaterial.CLOTH)
+            GLES30.glUniform3f(uMatProps, 0.04f, 0.82f, 3.0f)
+            GLES30.glUniform3f(uTint, 1f, 1f, 1f)
+            GLES30.glUniform1f(uAlpha, 1f)
             for (z in sim.zombies) {
                 val dSq = distSq(z.x, z.z, camPos[0], camPos[2])
                 if (dSq > maxDistSq) continue
